@@ -498,6 +498,38 @@ pub struct ChannelKpis {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KpiSnapshot {
+    pub id: String,
+    pub recorded_at: String,
+    pub subscribers: u64,
+    pub total_views: u64,
+    pub video_count: u64,
+    pub ctr: Option<f64>,
+    pub retention: Option<f64>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChannelVideo {
+    pub video_id: String,
+    pub title: String,
+    pub published_at: String,
+    pub duration_seconds: u32,
+    pub is_short: bool,
+    pub views: u64,
+    pub likes: u64,
+    pub comments: u64,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncVideosResponse {
+    pub videos: Vec<ChannelVideo>,
+    pub count: usize,
+    pub message: String,
+}
+
 /// Representación segura de ajustes de API devuelta por GET /api/settings.
 /// Las claves nunca se envían en texto plano; siempre van enmascaradas.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

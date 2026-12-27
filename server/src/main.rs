@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
@@ -17,12 +17,19 @@ use tower_http::services::ServeDir;
 
 const AI_COOLDOWN_SECS: u64 = 15;
 const YT_SYNC_COOLDOWN_SECS: u64 = 5;
+const YT_VIDEOS_COOLDOWN_SECS: u64 = 10;
 
 #[derive(Clone)]
 struct AppState {
     conn: Arc<Mutex<Connection>>,
     last_ai_call: Arc<Mutex<Option<Instant>>>,
     last_yt_sync: Arc<Mutex<Option<Instant>>>,
+    last_yt_videos_sync: Arc<Mutex<Option<Instant>>>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SnapshotRangeQuery {
+    range: Option<String>,
 }
 
 fn check_and_stamp_cooldown(slot: &Mutex<Option<Instant>>, cooldown_secs: u64) -> Result<(), u64> {
@@ -74,6 +81,7 @@ async fn main() {
         conn: Arc::new(Mutex::new(conn)),
         last_ai_call: Arc::new(Mutex::new(None)),
         last_yt_sync: Arc::new(Mutex::new(None)),
+        last_yt_videos_sync: Arc::new(Mutex::new(None)),
     };
 
     let cors = CorsLayer::new()
@@ -106,6 +114,9 @@ async fn main() {
         .route("/snapshots/{id}", axum::routing::delete(delete_snapshot))
         .route("/kpis", get(get_kpis))
         .route("/youtube/sync", post(sync_youtube))
+        .route("/youtube/snapshots", get(get_kpi_snapshots))
+        .route("/youtube/videos", get(get_channel_videos))
+        .route("/youtube/videos/sync", post(sync_youtube_videos))
         // Settings (always masked on GET)
         .route("/settings", get(get_settings).put(put_settings))
         .route("/settings/test", post(test_settings))
@@ -680,7 +691,22 @@ async fn post_snapshot(
         Err(e) => return e.into_response(),
     };
     match db::create_snapshot(&conn, req) {
-        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Ok(item) => {
+            if let Ok(kpis) = db::get_kpis(&conn) {
+                let ctr_opt = if item.ctr > 0.0 { Some(item.ctr) } else { None };
+                let _ = db::update_manual_ctr_kpi(&conn, item.ctr);
+                let _ = db::insert_kpi_snapshot_dedup(
+                    &conn,
+                    kpis.subscribers,
+                    kpis.total_views,
+                    kpis.video_count,
+                    ctr_opt,
+                    None,
+                    "manual",
+                );
+            }
+            (StatusCode::CREATED, Json(item)).into_response()
+        }
         Err(e) => internal_err(e).into_response(),
     }
 }
@@ -751,15 +777,26 @@ async fn sync_youtube(State(state): State<AppState>) -> impl IntoResponse {
                 stats.total_views,
                 stats.video_count,
             ) {
-                Ok(kpis) => Json(SyncResponse {
-                    kpis,
-                    message: format!(
-                        "Sincronizado {} desde YouTube Data API v3 ({} subs, {} vistas, {} videos).",
-                        stats.handle, stats.subscribers, stats.total_views, stats.video_count
-                    ),
-                    configured: true,
-                })
-                .into_response(),
+                Ok(kpis) => {
+                    let _ = db::insert_kpi_snapshot_dedup(
+                        &conn,
+                        stats.subscribers,
+                        stats.total_views,
+                        stats.video_count,
+                        None,
+                        None,
+                        "youtube_api_v3",
+                    );
+                    Json(SyncResponse {
+                        kpis,
+                        message: format!(
+                            "Sincronizado {} desde YouTube Data API v3 ({} subs, {} vistas, {} videos).",
+                            stats.handle, stats.subscribers, stats.total_views, stats.video_count
+                        ),
+                        configured: true,
+                    })
+                    .into_response()
+                }
                 Err(e) => internal_err(e).into_response(),
             }
         }
@@ -773,6 +810,90 @@ async fn sync_youtube(State(state): State<AppState>) -> impl IntoResponse {
                 Json(serde_json::json!({
                     "error": err,
                     "configured": true
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_kpi_snapshots(
+    State(state): State<AppState>,
+    Query(query): Query<SnapshotRangeQuery>,
+) -> impl IntoResponse {
+    let range = query.range.unwrap_or_else(|| "30d".to_string());
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_kpi_snapshots(&conn, &range) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn get_channel_videos(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_channel_videos(&conn) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn sync_youtube_videos(State(state): State<AppState>) -> impl IntoResponse {
+    let (handle, yt_key) = {
+        let conn = match lock_db(&state) {
+            Ok(c) => c,
+            Err(e) => return e.into_response(),
+        };
+        match db::get_raw_youtube_key(&conn) {
+            Ok(v) => v,
+            Err(e) => return internal_err(e).into_response(),
+        }
+    };
+
+    if yt_key.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "No hay YouTube API Key configurada. Abre 'Configurar API' para añadirla."
+            })),
+        )
+            .into_response();
+    }
+
+    if let Err(wait) = check_and_stamp_cooldown(&state.last_yt_videos_sync, YT_VIDEOS_COOLDOWN_SECS) {
+        return cooldown_response(wait, "sincronizar videos");
+    }
+
+    match ai::fetch_youtube_channel_videos(&yt_key, &handle).await {
+        Ok(videos) => {
+            let conn = match lock_db(&state) {
+                Ok(c) => c,
+                Err(e) => return e.into_response(),
+            };
+            if let Err(e) = db::upsert_channel_videos(&conn, &videos) {
+                return internal_err(e).into_response();
+            }
+            let all = db::list_channel_videos(&conn).unwrap_or(videos);
+            let count = all.len();
+            Json(SyncVideosResponse {
+                videos: all,
+                count,
+                message: format!("Sincronizados {count} videos desde YouTube Data API v3."),
+            })
+            .into_response()
+        }
+        Err(err) => {
+            tracing::error!("Error en POST /api/youtube/videos/sync: {err}");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": err,
+                    "retry_after": YT_VIDEOS_COOLDOWN_SECS
                 })),
             )
                 .into_response()

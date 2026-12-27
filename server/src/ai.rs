@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::Deserialize;
-use shared::{ConnectionCheck, TitleAngle};
+use shared::{ChannelVideo, ConnectionCheck, TitleAngle};
 
 const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 
@@ -357,6 +357,200 @@ pub async fn fetch_youtube_channel_stats(
         total_views: parse_u64("viewCount"),
         video_count: parse_u64("videoCount"),
     })
+}
+
+/// Parsea duración ISO 8601 de YouTube (ej. `PT1M30S`, `PT45S`, `PT1H2M3S`) a segundos.
+pub fn parse_iso8601_duration(raw: &str) -> u32 {
+    let s = raw.trim().strip_prefix("PT").unwrap_or("");
+    let mut num = 0u32;
+    let mut total = 0u32;
+    for ch in s.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            num = num.saturating_mul(10).saturating_add(d);
+        } else {
+            match ch {
+                'H' => total = total.saturating_add(num.saturating_mul(3600)),
+                'M' => total = total.saturating_add(num.saturating_mul(60)),
+                'S' => total = total.saturating_add(num),
+                _ => {}
+            }
+            num = 0;
+        }
+    }
+    total
+}
+
+/// Sincroniza hasta los 50 videos más recientes del canal usando YouTube Data API v3:
+/// 1) `channels?part=snippet,statistics,contentDetails&forHandle=...` -> playlist de uploads
+/// 2) `playlistItems?part=snippet,contentDetails&playlistId=...&maxResults=50`
+/// 3) `videos?part=snippet,statistics,contentDetails&id=...` en lote
+pub async fn fetch_youtube_channel_videos(
+    api_key: &str,
+    handle: &str,
+) -> Result<Vec<ChannelVideo>, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("No hay YouTube API Key configurada.".to_string());
+    }
+    let clean_handle = handle.trim().trim_start_matches('@');
+    if clean_handle.is_empty() {
+        return Err("El @handle del canal está vacío.".to_string());
+    }
+
+    let client = http_client()?;
+
+    // Paso 1: obtener playlist de uploads
+    let ch_resp = client
+        .get("https://www.googleapis.com/youtube/v3/channels")
+        .header("x-goog-api-key", key)
+        .query(&[
+            ("part", "snippet,statistics,contentDetails"),
+            ("forHandle", clean_handle),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Error de red consultando canal en YouTube: {e}"))?;
+
+    if !ch_resp.status().is_success() {
+        let status = ch_resp.status();
+        let body = ch_resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(240).collect();
+        return Err(format!("YouTube channels respondió HTTP {status}: {snippet}"));
+    }
+
+    let ch_json: serde_json::Value = ch_resp
+        .json()
+        .await
+        .map_err(|e| format!("Error leyendo JSON de channels: {e}"))?;
+    let uploads_id = ch_json
+        .pointer("/items/0/contentDetails/relatedPlaylists/uploads")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            format!("No se encontró la playlist de uploads para @{clean_handle}.")
+        })?
+        .to_string();
+
+    // Paso 2: listar hasta 50 items de la playlist de uploads
+    let pl_resp = client
+        .get("https://www.googleapis.com/youtube/v3/playlistItems")
+        .header("x-goog-api-key", key)
+        .query(&[
+            ("part", "snippet,contentDetails"),
+            ("playlistId", uploads_id.as_str()),
+            ("maxResults", "50"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Error de red consultando playlistItems: {e}"))?;
+
+    if !pl_resp.status().is_success() {
+        let status = pl_resp.status();
+        let body = pl_resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(240).collect();
+        return Err(format!(
+            "YouTube playlistItems respondió HTTP {status}: {snippet}"
+        ));
+    }
+
+    let pl_json: serde_json::Value = pl_resp
+        .json()
+        .await
+        .map_err(|e| format!("Error leyendo JSON de playlistItems: {e}"))?;
+
+    let video_ids: Vec<String> = pl_json
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.pointer("/contentDetails/videoId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if video_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Paso 3: obtener estadísticas y duración en lote
+    let ids_csv = video_ids.join(",");
+    let v_resp = client
+        .get("https://www.googleapis.com/youtube/v3/videos")
+        .header("x-goog-api-key", key)
+        .query(&[
+            ("part", "snippet,statistics,contentDetails"),
+            ("id", ids_csv.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Error de red consultando videos en lote: {e}"))?;
+
+    if !v_resp.status().is_success() {
+        let status = v_resp.status();
+        let body = v_resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(240).collect();
+        return Err(format!("YouTube videos respondió HTTP {status}: {snippet}"));
+    }
+
+    let v_json: serde_json::Value = v_resp
+        .json()
+        .await
+        .map_err(|e| format!("Error leyendo JSON de videos: {e}"))?;
+
+    let synced_at = chrono_now_iso();
+    let parse_stat = |item: &serde_json::Value, field: &str| -> u64 {
+        item.pointer(&format!("/statistics/{field}"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+
+    let videos = v_json
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let video_id = item.get("id").and_then(|v| v.as_str())?.to_string();
+                    let title = item
+                        .pointer("/snippet/title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Sin título")
+                        .to_string();
+                    let published_at = item
+                        .pointer("/snippet/publishedAt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let dur_str = item
+                        .pointer("/contentDetails/duration")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let duration_seconds = parse_iso8601_duration(dur_str);
+                    Some(ChannelVideo {
+                        video_id,
+                        title,
+                        published_at,
+                        duration_seconds,
+                        is_short: duration_seconds > 0 && duration_seconds <= 180,
+                        views: parse_stat(item, "viewCount"),
+                        likes: parse_stat(item, "likeCount"),
+                        comments: parse_stat(item, "commentCount"),
+                        synced_at: synced_at.clone(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(videos)
+}
+
+fn chrono_now_iso() -> String {
+    chrono::Utc::now().to_rfc3339()
 }
 
 pub async fn test_youtube_connection(api_key: &str, handle: &str) -> ConnectionCheck {

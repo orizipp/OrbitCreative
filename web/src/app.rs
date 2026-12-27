@@ -15,10 +15,11 @@ pub enum View {
     Checklists,
     ChannelStats,
     StatsLog,
+    Help,
 }
 
 impl View {
-    pub const ALL: [View; 7] = [
+    pub const ALL: [View; 8] = [
         Self::Ideas,
         Self::Planner,
         Self::Titles,
@@ -26,6 +27,7 @@ impl View {
         Self::Checklists,
         Self::ChannelStats,
         Self::StatsLog,
+        Self::Help,
     ];
 
     pub fn icon(self) -> impl IntoView {
@@ -37,6 +39,7 @@ impl View {
             Self::Checklists => view! { <IconChecklists /> }.into_any(),
             Self::ChannelStats => view! { <IconStats /> }.into_any(),
             Self::StatsLog => view! { <IconHistory /> }.into_any(),
+            Self::Help => view! { <IconHelp /> }.into_any(),
         }
     }
 
@@ -49,6 +52,7 @@ impl View {
             Self::Checklists => "#checklists",
             Self::ChannelStats => "#stats",
             Self::StatsLog => "#stats-log",
+            Self::Help => "#help",
         }
     }
 
@@ -60,6 +64,7 @@ impl View {
             "#checklists" => Self::Checklists,
             "#stats" => Self::ChannelStats,
             "#stats-log" => Self::StatsLog,
+            "#help" => Self::Help,
             _ => Self::Ideas,
         }
     }
@@ -73,6 +78,7 @@ impl View {
             Self::Checklists => "Publicaciones",
             Self::ChannelStats => "Estadísticas",
             Self::StatsLog => "Registro de stats",
+            Self::Help => "Ayuda",
         }
     }
 }
@@ -90,15 +96,48 @@ fn write_hash_view(view: View) {
     }
 }
 
+const WELCOME_SESSION_KEY: &str = "orbit_welcome_seen";
+
+fn should_show_welcome() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(Some(storage)) = window.session_storage() else {
+        return false;
+    };
+    if storage.get_item(WELCOME_SESSION_KEY).ok().flatten().is_some() {
+        return false;
+    }
+    let _ = storage.set_item(WELCOME_SESSION_KEY, "1");
+    true
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let initial_view = read_hash_view();
     let (active_view, set_active_view) = signal(initial_view);
     let (collapsed, set_collapsed) = signal(false);
     let (show_settings_modal, set_show_settings_modal) = signal(false);
+    let (show_welcome, set_show_welcome) = signal(should_show_welcome());
     let (toast, set_toast) = signal(Option::<String>::None);
     let (toast_seq, set_toast_seq) = signal(0u64);
     let (settings, set_settings) = signal(AppSettings::default());
+
+    Effect::new(move |_| {
+        if show_welcome.get_untracked() {
+            if let Some(window) = web_sys::window() {
+                use wasm_bindgen::closure::Closure;
+                use wasm_bindgen::JsCast;
+                let cb = Closure::once_into_js(move || {
+                    set_show_welcome.set(false);
+                });
+                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.unchecked_ref(),
+                    4650,
+                );
+            }
+        }
+    });
 
     let notify = Callback::new(move |msg: String| {
         let next = toast_seq.get_untracked().wrapping_add(1);
@@ -145,7 +184,7 @@ pub fn App() -> impl IntoView {
             <aside class=move || if collapsed.get() { "sidebar collapsed" } else { "sidebar" }>
                 <div class="sidebar-header">
                     <div class="brand">
-                        <span class="brand-mark">"CR"</span>
+                        <img class="brand-logo" src="orbit-logo.png" alt="Orbit Creative" />
                         {move || if !collapsed.get() {
                             view! { <span class="brand-title">"Orbit Creative"</span> }.into_any()
                         } else {
@@ -217,6 +256,7 @@ pub fn App() -> impl IntoView {
                         </div>
                     }.into_any(),
                     View::StatsLog => view! { <div class="view-panel"><views::stats_log::StatsLogView notify=notify /></div> }.into_any(),
+                    View::Help => view! { <div class="view-panel"><views::help::HelpView open_settings=open_settings /></div> }.into_any(),
                 }}
             </main>
 
@@ -227,6 +267,15 @@ pub fn App() -> impl IntoView {
                     on_close=move || set_show_settings_modal.set(false)
                     notify=notify
                 />
+            })}
+
+            {move || show_welcome.get().then(|| view! {
+                <div class="welcome-overlay" aria-hidden="true">
+                    <div class="welcome-content">
+                        <img class="welcome-logo" src="orbit-logo.png" alt="Orbit Creative" />
+                        <div class="welcome-title">"Bienvenido a Orbit Creative"</div>
+                    </div>
+                </div>
             })}
 
             {move || toast.get().map(|msg| view! {

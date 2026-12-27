@@ -174,6 +174,29 @@ pub fn init_db(db_path: &str) -> SqlResult<Connection> {
             date TEXT PRIMARY KEY,
             count INTEGER NOT NULL DEFAULT 0
         );
+
+        CREATE TABLE IF NOT EXISTS kpi_snapshots (
+            id TEXT PRIMARY KEY,
+            recorded_at TEXT NOT NULL,
+            subscribers INTEGER NOT NULL DEFAULT 0,
+            total_views INTEGER NOT NULL DEFAULT 0,
+            video_count INTEGER NOT NULL DEFAULT 0,
+            ctr REAL,
+            retention REAL,
+            source TEXT NOT NULL DEFAULT 'youtube_api_v3'
+        );
+
+        CREATE TABLE IF NOT EXISTS channel_videos (
+            video_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            published_at TEXT NOT NULL,
+            duration_seconds INTEGER NOT NULL DEFAULT 0,
+            is_short INTEGER NOT NULL DEFAULT 0,
+            views INTEGER NOT NULL DEFAULT 0,
+            likes INTEGER NOT NULL DEFAULT 0,
+            comments INTEGER NOT NULL DEFAULT 0,
+            synced_at TEXT NOT NULL
+        );
         ",
     )?;
 
@@ -1074,4 +1097,194 @@ pub fn increment_ai_daily_usage(conn: &Connection) -> SqlResult<u64> {
         |r| r.get(0),
     )?;
     Ok(count.max(0) as u64)
+}
+
+// --- KPI Snapshots ---
+pub fn insert_kpi_snapshot_dedup(
+    conn: &Connection,
+    subscribers: u64,
+    total_views: u64,
+    video_count: u64,
+    ctr: Option<f64>,
+    retention: Option<f64>,
+    source: &str,
+) -> SqlResult<()> {
+    let now = now_iso();
+    let current_hour: String = now.chars().take(13).collect(); // YYYY-MM-DDTHH
+
+    let last: Option<(String, i64, i64, i64, Option<f64>, Option<f64>, String)> = conn
+        .query_row(
+            "SELECT recorded_at, subscribers, total_views, video_count, ctr, retention, source
+             FROM kpi_snapshots ORDER BY recorded_at DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .ok();
+
+    if let Some((last_at, last_subs, last_views, last_vids, last_ctr, last_ret, last_src)) = last {
+        let last_hour: String = last_at.chars().take(13).collect();
+        let same_ctr = match (last_ctr, ctr) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.001,
+            _ => false,
+        };
+        let same_ret = match (last_ret, retention) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.001,
+            _ => false,
+        };
+        if last_hour == current_hour
+            && last_subs == subscribers as i64
+            && last_views == total_views as i64
+            && last_vids == video_count as i64
+            && same_ctr
+            && same_ret
+            && last_src == source
+        {
+            return Ok(());
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO kpi_snapshots (id, recorded_at, subscribers, total_views, video_count, ctr, retention, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            Uuid::new_v4().to_string(),
+            now,
+            subscribers as i64,
+            total_views as i64,
+            video_count as i64,
+            ctr,
+            retention,
+            source
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_kpi_snapshots(conn: &Connection, range: &str) -> SqlResult<Vec<KpiSnapshot>> {
+    let cutoff: Option<String> = match range {
+        "7d" => Some((Utc::now() - chrono::Duration::days(7)).to_rfc3339()),
+        "30d" => Some((Utc::now() - chrono::Duration::days(30)).to_rfc3339()),
+        _ => None,
+    };
+
+    let mut out = Vec::new();
+    match cutoff {
+        Some(since) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, recorded_at, subscribers, total_views, video_count, ctr, retention, source
+                 FROM kpi_snapshots WHERE recorded_at >= ?1 ORDER BY recorded_at ASC",
+            )?;
+            let rows = stmt.query_map(params![since], |r| {
+                Ok(KpiSnapshot {
+                    id: r.get(0)?,
+                    recorded_at: r.get(1)?,
+                    subscribers: r.get::<_, i64>(2)?.max(0) as u64,
+                    total_views: r.get::<_, i64>(3)?.max(0) as u64,
+                    video_count: r.get::<_, i64>(4)?.max(0) as u64,
+                    ctr: r.get(5)?,
+                    retention: r.get(6)?,
+                    source: r.get(7)?,
+                })
+            })?;
+            for item in rows {
+                out.push(item?);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT id, recorded_at, subscribers, total_views, video_count, ctr, retention, source
+                 FROM kpi_snapshots ORDER BY recorded_at ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(KpiSnapshot {
+                    id: r.get(0)?,
+                    recorded_at: r.get(1)?,
+                    subscribers: r.get::<_, i64>(2)?.max(0) as u64,
+                    total_views: r.get::<_, i64>(3)?.max(0) as u64,
+                    video_count: r.get::<_, i64>(4)?.max(0) as u64,
+                    ctr: r.get(5)?,
+                    retention: r.get(6)?,
+                    source: r.get(7)?,
+                })
+            })?;
+            for item in rows {
+                out.push(item?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn update_manual_ctr_kpi(conn: &Connection, ctr: f64) -> SqlResult<()> {
+    if ctr > 0.0 {
+        conn.execute(
+            "UPDATE channel_kpis SET avg_ctr = ?1 WHERE id = 1",
+            params![ctr],
+        )?;
+    }
+    Ok(())
+}
+
+// --- Channel Videos ---
+pub fn upsert_channel_videos(conn: &Connection, videos: &[ChannelVideo]) -> SqlResult<()> {
+    for v in videos {
+        conn.execute(
+            "INSERT INTO channel_videos (video_id, title, published_at, duration_seconds, is_short, views, likes, comments, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(video_id) DO UPDATE SET
+                title = excluded.title,
+                published_at = excluded.published_at,
+                duration_seconds = excluded.duration_seconds,
+                is_short = excluded.is_short,
+                views = excluded.views,
+                likes = excluded.likes,
+                comments = excluded.comments,
+                synced_at = excluded.synced_at",
+            params![
+                v.video_id,
+                v.title,
+                v.published_at,
+                v.duration_seconds as i64,
+                i64::from(v.is_short),
+                v.views as i64,
+                v.likes as i64,
+                v.comments as i64,
+                v.synced_at
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn list_channel_videos(conn: &Connection) -> SqlResult<Vec<ChannelVideo>> {
+    let mut stmt = conn.prepare(
+        "SELECT video_id, title, published_at, duration_seconds, is_short, views, likes, comments, synced_at
+         FROM channel_videos ORDER BY views DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ChannelVideo {
+            video_id: r.get(0)?,
+            title: r.get(1)?,
+            published_at: r.get(2)?,
+            duration_seconds: r.get::<_, i64>(3)?.max(0) as u32,
+            is_short: r.get::<_, i64>(4)? != 0,
+            views: r.get::<_, i64>(5)?.max(0) as u64,
+            likes: r.get::<_, i64>(6)?.max(0) as u64,
+            comments: r.get::<_, i64>(7)?.max(0) as u64,
+            synced_at: r.get(8)?,
+        })
+    })?;
+    rows.collect()
 }

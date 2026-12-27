@@ -258,6 +258,18 @@ pub async fn sync_youtube() -> Result<SyncResponse, ApiError> {
     post_json_api("/youtube/sync", &serde_json::json!({})).await
 }
 
+pub async fn fetch_kpi_snapshots(range: &str) -> Result<Vec<KpiSnapshot>, String> {
+    get_json(&format!("/youtube/snapshots?range={range}")).await
+}
+
+pub async fn fetch_channel_videos() -> Result<Vec<ChannelVideo>, String> {
+    get_json("/youtube/videos").await
+}
+
+pub async fn sync_youtube_videos() -> Result<SyncVideosResponse, ApiError> {
+    post_json_api("/youtube/videos/sync", &serde_json::json!({})).await
+}
+
 pub async fn fetch_ai_usage() -> Result<AiUsage, String> {
     get_json("/usage/ai").await
 }

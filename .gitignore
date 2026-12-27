@@ -1,5 +1,7 @@
 target/
 dist/
+build/
+*.AppImage
 data/
 .env
 *.db

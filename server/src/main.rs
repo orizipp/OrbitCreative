@@ -69,6 +69,48 @@ fn lock_db(state: &AppState) -> Result<std::sync::MutexGuard<'_, Connection>, (S
     state.conn.lock().map_err(|_| internal_err("Database lock poisoned"))
 }
 
+fn resolve_dist_dir() -> std::path::PathBuf {
+    use std::path::{Path, PathBuf};
+
+    if let Ok(env_dir) = std::env::var("ORBIT_DIST_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_dir() {
+                return candidate;
+            }
+            tracing::warn!(
+                "ORBIT_DIST_DIR apunta a un directorio inexistente: {}",
+                candidate.display()
+            );
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let exe_dist = exe_dir.join("dist");
+            if exe_dist.is_dir() {
+                return exe_dist;
+            }
+        }
+    }
+
+    let dev_parent_dist = PathBuf::from("../dist");
+    if dev_parent_dist.is_dir() {
+        return dev_parent_dist;
+    }
+
+    let manifest_dist = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("dist");
+    if manifest_dist.is_dir() {
+        return manifest_dist;
+    }
+
+    PathBuf::from("dist")
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
@@ -126,10 +168,8 @@ async fn main() {
         .route("/export/csv", get(export_csv))
         .route("/import/json", post(import_json));
 
-    let dist_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("dist");
+    let dist_dir = resolve_dist_dir();
+    tracing::info!("Sirviendo assets estáticos desde: {}", dist_dir.display());
 
     let app = Router::new()
         .nest("/api", api)

@@ -1,0 +1,25 @@
+[build]
+target = "index.html"
+dist = "../dist"
+
+[watch]
+ignore = [
+    "data",
+    "../data",
+    "../dist",
+    "../target",
+    "../server",
+    "data/cortes.db",
+    "data/cortes.db-wal",
+    "data/cortes.db-shm",
+    "../data/cortes.db",
+    "../data/cortes.db-wal",
+    "../data/cortes.db-shm",
+]
+
+[serve]
+address = "127.0.0.1"
+port = 8080
+
+[[proxy]]
+backend = "http://127.0.0.1:3000/api"

@@ -1,0 +1,767 @@
+mod ai;
+mod db;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use rusqlite::Connection;
+use shared::*;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::ServeDir;
+
+#[derive(Clone)]
+struct AppState {
+    conn: Arc<Mutex<Connection>>,
+}
+
+fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": err.to_string() })),
+    )
+}
+
+fn lock_db(state: &AppState) -> Result<std::sync::MutexGuard<'_, Connection>, (StatusCode, Json<serde_json::Value>)> {
+    state.conn.lock().map_err(|_| internal_err("Database lock poisoned"))
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    let db_path = db::canonical_db_path();
+    let db_path_str = db_path.to_string_lossy().into_owned();
+    let conn = db::init_db(&db_path_str)
+        .unwrap_or_else(|e| panic!("No se pudo inicializar SQLite en {db_path_str}: {e}"));
+    let state = AppState {
+        conn: Arc::new(Mutex::new(conn)),
+    };
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let api = Router::new()
+        .route("/health", get(health))
+        // Ideas
+        .route("/ideas", get(get_ideas).post(post_idea))
+        .route("/ideas/generate", post(generate_ideas))
+        .route("/ideas/{id}", put(put_idea).delete(delete_idea))
+        // Videos
+        .route("/videos", get(get_videos).post(post_video))
+        .route("/videos/{id}", put(put_video).delete(delete_video))
+        // Titles
+        .route("/titles", get(get_titles).post(post_title))
+        .route("/titles/generate", post(generate_titles))
+        .route("/titles/{id}", put(put_title).delete(delete_title))
+        // Scripts
+        .route("/scripts", get(get_scripts).post(post_script))
+        .route("/scripts/{id}", put(put_script).delete(delete_script))
+        .route("/scripts/{id}/markdown", get(get_script_markdown))
+        // Checklists
+        .route("/checklists", get(get_checklists).post(post_checklist))
+        .route("/checklists/{id}", put(put_checklist).delete(delete_checklist))
+        // Snapshots & KPIs
+        .route("/snapshots", get(get_snapshots).post(post_snapshot))
+        .route("/snapshots/{id}", axum::routing::delete(delete_snapshot))
+        .route("/kpis", get(get_kpis))
+        .route("/youtube/sync", post(sync_youtube))
+        // Settings (always masked on GET)
+        .route("/settings", get(get_settings).put(put_settings))
+        // Export / Import
+        .route("/export/json", get(export_json))
+        .route("/export/csv", get(export_csv))
+        .route("/import/json", post(import_json));
+
+    let dist_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("dist");
+
+    let app = Router::new()
+        .nest("/api", api)
+        .fallback_service(ServeDir::new(dist_dir))
+        .layer(cors)
+        .with_state(state);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+    tracing::info!("Orbit Creative server escuchando en http://{addr} (DB: {db_path_str})");
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("No se pudo enlazar 127.0.0.1:3000");
+    axum::serve(listener, app).await.expect("Error en servidor Axum");
+}
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok", "service": "orbit-creative-server" }))
+}
+
+// --- Ideas ---
+async fn get_ideas(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_ideas(&conn) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn post_idea(
+    State(state): State<AppState>,
+    Json(req): Json<CreateIdeaRequest>,
+) -> impl IntoResponse {
+    if req.title.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El título es obligatorio" }))).into_response();
+    }
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::create_idea(&conn, req) {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn put_idea(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateIdeaRequest>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::update_idea(&conn, &id, req) {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn delete_idea(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::delete_idea(&conn, &id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn generate_ideas(
+    State(state): State<AppState>,
+    Json(req): Json<GenerateIdeasRequest>,
+) -> impl IntoResponse {
+    let niche = if req.niche.trim().is_empty() {
+        "creación de contenido".to_string()
+    } else {
+        req.niche.trim().to_string()
+    };
+    let count = req.count.unwrap_or(3).clamp(1, 5);
+    let templates = [
+        (
+            format!("3 errores invisibles en {niche} que frenan tu crecimiento"),
+            format!("Análisis directo de los fallos más comunes en {niche} y cómo corregirlos hoy."),
+        ),
+        (
+            format!("Mi flujo real de {niche} en menos de 45 minutos"),
+            format!("Paso a paso cronometrado mostrando atajos y plantillas para {niche}."),
+        ),
+        (
+            format!("Probé un enfoque radical en {niche} durante 7 días"),
+            format!("Resultados medibles, capturas de retención y lecciones clave sobre {niche}."),
+        ),
+        (
+            format!("Qué cambiaría hoy si empezara desde cero en {niche}"),
+            format!("Hoja de ruta mínima sin equipo caro para destacar en {niche}."),
+        ),
+        (
+            format!("Comparativa real: método rápido vs método pro en {niche}"),
+            format!("Prueba A/B con métricas claras de tiempo, calidad y retención."),
+        ),
+    ];
+
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    let mut created = Vec::new();
+    for (title, description) in templates.into_iter().take(count) {
+        match db::create_idea(
+            &conn,
+            CreateIdeaRequest {
+                title,
+                description,
+                category: "IA".to_string(),
+                status: IdeaStatus::Activa,
+                tags: vec!["ia".to_string(), niche.to_lowercase()],
+            },
+        ) {
+            Ok(idea) => created.push(idea),
+            Err(e) => return internal_err(e).into_response(),
+        }
+    }
+    (StatusCode::CREATED, Json(created)).into_response()
+}
+
+// --- Videos ---
+async fn get_videos(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_videos(&conn) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn post_video(
+    State(state): State<AppState>,
+    Json(req): Json<CreateVideoRequest>,
+) -> impl IntoResponse {
+    if req.title.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El título es obligatorio" }))).into_response();
+    }
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::create_video(&conn, req) {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn put_video(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateVideoRequest>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::update_video(&conn, &id, req) {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn delete_video(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::delete_video(&conn, &id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+// --- Titles ---
+async fn get_titles(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_titles(&conn) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn post_title(
+    State(state): State<AppState>,
+    Json(req): Json<CreateTitleRequest>,
+) -> impl IntoResponse {
+    if req.text.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El texto es obligatorio" }))).into_response();
+    }
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::create_title(&conn, req) {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn generate_titles(
+    State(state): State<AppState>,
+    Json(req): Json<GenerateTitlesRequest>,
+) -> impl IntoResponse {
+    let topic = if req.topic.trim().is_empty() {
+        "edición de video".to_string()
+    } else {
+        req.topic.trim().to_string()
+    };
+
+    // Leer API Key y conteo actual antes de hacer llamadas async externas (sin retener el Mutex).
+    let (ai_key, existing_count) = {
+        let conn = match lock_db(&state) {
+            Ok(c) => c,
+            Err(e) => return e.into_response(),
+        };
+        let key = db::get_raw_ai_key(&conn).unwrap_or_default();
+        let count = db::list_titles(&conn).map(|l| l.len()).unwrap_or(0);
+        (key, count)
+    };
+
+    let (generated, source, message) = if !ai_key.trim().is_empty() {
+        match ai::generate_titles_with_ai(&ai_key, &topic).await {
+            Ok((titles, provider)) => (
+                titles,
+                "ai".to_string(),
+                format!("4 títulos generados con IA ({provider})."),
+            ),
+            Err(err) => {
+                tracing::warn!("Fallback en generate_titles por error de IA: {err}");
+                (
+                    ai::generate_titles_fallback(&topic, existing_count),
+                    "fallback".to_string(),
+                    "IA no disponible; se generaron variantes locales de respaldo.".to_string(),
+                )
+            }
+        }
+    } else {
+        (
+            ai::generate_titles_fallback(&topic, existing_count),
+            "fallback".to_string(),
+            "Sin API Key de IA configurada; usando variantes locales de respaldo.".to_string(),
+        )
+    };
+
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    let mut created = Vec::new();
+    for (angle, text) in generated {
+        match db::create_title(
+            &conn,
+            CreateTitleRequest {
+                video_id: req.video_id.clone(),
+                topic: topic.clone(),
+                angle,
+                text,
+            },
+        ) {
+            Ok(t) => created.push(t),
+            Err(e) => return internal_err(e).into_response(),
+        }
+    }
+    (
+        StatusCode::CREATED,
+        Json(GenerateTitlesResponse {
+            titles: created,
+            source,
+            message,
+        }),
+    )
+        .into_response()
+}
+
+async fn put_title(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateTitleRequest>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::update_title(&conn, &id, req) {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn delete_title(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::delete_title(&conn, &id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+// --- Scripts ---
+async fn get_scripts(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_scripts(&conn) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn post_script(
+    State(state): State<AppState>,
+    Json(req): Json<CreateScriptRequest>,
+) -> impl IntoResponse {
+    if req.title.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El título es obligatorio" }))).into_response();
+    }
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::create_script(&conn, req) {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn put_script(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateScriptRequest>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::update_script(&conn, &id, req) {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn delete_script(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::delete_script(&conn, &id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn get_script_markdown(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_scripts(&conn) {
+        Ok(items) => match items.into_iter().find(|s| s.id == id) {
+            Some(s) => (
+                [(header::CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8"))],
+                s.to_markdown(),
+            )
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+// --- Checklists ---
+async fn get_checklists(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_checklists(&conn) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn post_checklist(
+    State(state): State<AppState>,
+    Json(req): Json<CreateChecklistRequest>,
+) -> impl IntoResponse {
+    if req.video_title.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El título del video es obligatorio" }))).into_response();
+    }
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::create_checklist(&conn, req) {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn put_checklist(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateChecklistRequest>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::update_checklist(&conn, &id, req) {
+        Ok(Some(item)) => Json(item).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn delete_checklist(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::delete_checklist(&conn, &id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+// --- Snapshots & KPIs ---
+async fn get_snapshots(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_snapshots(&conn) {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn post_snapshot(
+    State(state): State<AppState>,
+    Json(req): Json<CreateSnapshotRequest>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::create_snapshot(&conn, req) {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn delete_snapshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::delete_snapshot(&conn, &id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn get_kpis(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::get_kpis(&conn) {
+        Ok(kpis) => Json(kpis).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn sync_youtube(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    let (handle, yt_key) = match db::get_raw_youtube_key(&conn) {
+        Ok(v) => v,
+        Err(e) => return internal_err(e).into_response(),
+    };
+    let configured = !yt_key.trim().is_empty();
+    let source = if configured { "youtube_api_ready" } else { "local_demo" };
+    match db::mark_kpis_synced(&conn, &handle, source) {
+        Ok(kpis) => {
+            let message = if configured {
+                format!("Sincronización preparada para {handle} (API Key guardada y lista para Slice 1).")
+            } else {
+                "No hay YouTube API Key configurada. Abre 'Configurar API' para añadirla.".to_string()
+            };
+            Json(SyncResponse {
+                kpis,
+                message,
+                configured,
+            })
+            .into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+// --- Settings ---
+async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::get_settings_public(&conn) {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateAppSettingsRequest>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::update_settings(&conn, req) {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+// --- Export / Import ---
+async fn export_json(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::build_export_bundle(&conn) {
+        Ok(bundle) => {
+            let body = serde_json::to_string_pretty(&bundle).unwrap_or_default();
+            (
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8")),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        HeaderValue::from_static("attachment; filename=\"orbit-creative-export.json\""),
+                    ),
+                ],
+                body,
+            )
+                .into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+async fn export_csv(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::list_snapshots(&conn) {
+        Ok(snaps) => {
+            let mut out = String::from(
+                "id,label,window,views,likes,comments,ctr,avg_view_duration_sec,subscribers_gained,recorded_at\n",
+            );
+            for s in snaps {
+                out.push_str(&format!(
+                    "{},{},{},{},{},{},{:.2},{},{},{}\n",
+                    csv_escape(&s.id),
+                    csv_escape(&s.label),
+                    s.window.as_str(),
+                    s.views,
+                    s.likes,
+                    s.comments,
+                    s.ctr,
+                    s.avg_view_duration_sec,
+                    s.subscribers_gained,
+                    csv_escape(&s.recorded_at)
+                ));
+            }
+            (
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8")),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        HeaderValue::from_static("attachment; filename=\"orbit-creative-snapshots.csv\""),
+                    ),
+                ],
+                out,
+            )
+                .into_response()
+        }
+        Err(e) => internal_err(e).into_response(),
+    }
+}
+
+async fn import_json(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    let mut imported_ideas = 0usize;
+    let mut imported_snapshots = 0usize;
+
+    if let Some(arr) = payload.get("ideas").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Ok(req) = serde_json::from_value::<CreateIdeaRequest>(item.clone()) {
+                if !req.title.trim().is_empty() && db::create_idea(&conn, req).is_ok() {
+                    imported_ideas += 1;
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = payload.get("snapshots").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Ok(req) = serde_json::from_value::<CreateSnapshotRequest>(item.clone()) {
+                if !req.label.trim().is_empty() && db::create_snapshot(&conn, req).is_ok() {
+                    imported_snapshots += 1;
+                }
+            }
+        }
+    } else if let Ok(req) = serde_json::from_value::<CreateSnapshotRequest>(payload) {
+        if !req.label.trim().is_empty() && db::create_snapshot(&conn, req).is_ok() {
+            imported_snapshots += 1;
+        }
+    }
+
+    Json(ImportResponse {
+        imported_ideas,
+        imported_snapshots,
+        message: format!("Importados {imported_snapshots} snapshots y {imported_ideas} ideas."),
+    })
+    .into_response()
+}

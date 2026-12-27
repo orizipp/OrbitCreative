@@ -1,6 +1,9 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use shared::{CreateIdeaRequest, GenerateIdeasRequest, Idea, IdeaStatus, UpdateIdeaRequest};
+use shared::{
+    CreateIdeaRequest, CreateVideoRequest, GenerateIdeasRequest, Idea, IdeaStatus,
+    UpdateIdeaRequest, VideoStage,
+};
 
 use crate::api;
 use crate::icons::{IconClose, IconSparkle};
@@ -75,6 +78,9 @@ pub fn IdeasView(notify: Callback<String>) -> impl IntoView {
 
         <div class="card-grid">
             {move || filtered().into_iter().map(|idea| {
+                let id_plan = idea.id.clone();
+                let title_plan = idea.title.clone();
+                let desc_plan = idea.description.clone();
                 let id_prod = idea.id.clone();
                 let id_arch = idea.id.clone();
                 let id_del = idea.id.clone();
@@ -90,6 +96,33 @@ pub fn IdeasView(notify: Callback<String>) -> impl IntoView {
                             {idea.tags.into_iter().map(|t| view! { <span>{format!("#{t}")}</span> }).collect_view()}
                         </div>
                         <div class="toolbar">
+                            <button class="btn btn-sm btn-primary" on:click=move |_| {
+                                let idea_id = id_plan.clone();
+                                let title = title_plan.clone();
+                                let notes = desc_plan.clone();
+                                spawn_local(async move {
+                                    let create_res = api::create_video(&CreateVideoRequest {
+                                        idea_id: Some(idea_id.clone()),
+                                        title,
+                                        stage: VideoStage::Idea,
+                                        priority: Some("Media".to_string()),
+                                        duration_target_sec: Some(540),
+                                        notes,
+                                        ..Default::default()
+                                    }).await;
+                                    match create_res {
+                                        Ok(_) => {
+                                            let _ = api::update_idea(&idea_id, &UpdateIdeaRequest {
+                                                status: Some(IdeaStatus::EnProduccion),
+                                                ..Default::default()
+                                            }).await;
+                                            reload();
+                                            notify.run("Idea enviada a Planificación.".to_string());
+                                        }
+                                        Err(e) => notify.run(format!("Error pasando a Planificación: {e}")),
+                                    }
+                                });
+                            }>"Pasar a Planificación"</button>
                             <button class="btn btn-sm" on:click=move |_| {
                                 let id = id_prod.clone();
                                 spawn_local(async move {
@@ -219,8 +252,8 @@ fn GenerateIdeasModal(
         };
         spawn_local(async move {
             match api::generate_ideas(&req).await {
-                Ok(items) => {
-                    notify.run(format!("Generadas {} ideas y guardadas en SQLite.", items.len()));
+                Ok(res) => {
+                    notify.run(res.message);
                     on_saved();
                     on_close();
                 }

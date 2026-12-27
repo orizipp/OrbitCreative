@@ -1,9 +1,22 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use serde::{Deserialize, Serialize};
 use shared::{CreateScriptRequest, ScriptDoc, UpdateScriptRequest};
 
 use crate::api;
 use crate::icons::IconDownload;
+
+const DRAFT_KEY_SCRIPT: &str = "orbit_draft_script";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScriptDraft {
+    id: String,
+    title: String,
+    hook: String,
+    development: String,
+    cuts_broll: String,
+    target_ppm: u32,
+}
 
 #[component]
 pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
@@ -14,6 +27,27 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
     let (development, set_development) = signal(String::new());
     let (cuts, set_cuts) = signal(String::new());
     let (ppm, set_ppm) = signal(155u32);
+    let (dirty, set_dirty) = signal(false);
+
+    let persist_draft = move || {
+        let Some(id) = selected_id.get_untracked() else { return };
+        let draft = ScriptDraft {
+            id,
+            title: title.get_untracked(),
+            hook: hook.get_untracked(),
+            development: development.get_untracked(),
+            cuts_broll: cuts.get_untracked(),
+            target_ppm: ppm.get_untracked(),
+        };
+        if let Ok(json) = serde_json::to_string(&draft) {
+            api::save_draft(DRAFT_KEY_SCRIPT, &json);
+        }
+    };
+
+    let mark_dirty = move || {
+        set_dirty.set(true);
+        persist_draft();
+    };
 
     let apply_doc = move |doc: &ScriptDoc| {
         set_selected_id.set(Some(doc.id.clone()));
@@ -22,6 +56,7 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
         set_development.set(doc.development.clone());
         set_cuts.set(doc.cuts_broll.clone());
         set_ppm.set(doc.target_ppm);
+        set_dirty.set(false);
     };
 
     let reload = move |keep_current: bool| {
@@ -29,7 +64,22 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
             match api::fetch_scripts().await {
                 Ok(list) => {
                     if !keep_current {
+                        let restored = api::load_draft(DRAFT_KEY_SCRIPT)
+                            .and_then(|raw| serde_json::from_str::<ScriptDraft>(&raw).ok());
                         if let Some(first) = list.first() {
+                            if let Some(draft) = restored {
+                                if list.iter().any(|s| s.id == draft.id) {
+                                    set_selected_id.set(Some(draft.id));
+                                    set_title.set(draft.title);
+                                    set_hook.set(draft.hook);
+                                    set_development.set(draft.development);
+                                    set_cuts.set(draft.cuts_broll);
+                                    set_ppm.set(draft.target_ppm);
+                                    set_dirty.set(true);
+                                    set_scripts.set(list);
+                                    return;
+                                }
+                            }
                             apply_doc(first);
                         }
                     }
@@ -69,6 +119,7 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
         spawn_local(async move {
             match api::create_script(&req).await {
                 Ok(doc) => {
+                    api::clear_draft(DRAFT_KEY_SCRIPT);
                     apply_doc(&doc);
                     reload(true);
                     notify.run("Nuevo guion creado.".to_string());
@@ -78,18 +129,20 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
         });
     };
 
-    let save_current = move |_| {
-        let Some(id) = selected_id.get() else { return };
+    let do_save = move || {
+        let Some(id) = selected_id.get_untracked() else { return };
         let req = UpdateScriptRequest {
-            title: Some(title.get()),
-            hook: Some(hook.get()),
-            development: Some(development.get()),
-            cuts_broll: Some(cuts.get()),
-            target_ppm: Some(ppm.get().max(80)),
+            title: Some(title.get_untracked()),
+            hook: Some(hook.get_untracked()),
+            development: Some(development.get_untracked()),
+            cuts_broll: Some(cuts.get_untracked()),
+            target_ppm: Some(ppm.get_untracked().max(80)),
         };
         spawn_local(async move {
             match api::update_script(&id, &req).await {
                 Ok(_) => {
+                    api::clear_draft(DRAFT_KEY_SCRIPT);
+                    set_dirty.set(false);
                     reload(true);
                     notify.run("Guion guardado en SQLite.".to_string());
                 }
@@ -98,12 +151,25 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
         });
     };
 
+    let save_current = move |_| {
+        do_save();
+    };
+
+    let on_keydown = move |ev: leptos::ev::KeyboardEvent| {
+        if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("s") {
+            ev.prevent_default();
+            do_save();
+        }
+    };
+
     let delete_current = move |_| {
         let Some(id) = selected_id.get() else { return };
         spawn_local(async move {
             match api::delete_script(&id).await {
                 Ok(_) => {
+                    api::clear_draft(DRAFT_KEY_SCRIPT);
                     set_selected_id.set(None);
+                    set_dirty.set(false);
                     reload(false);
                     notify.run("Guion eliminado.".to_string());
                 }
@@ -140,9 +206,12 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
         <div class="view-header">
             <div>
                 <h1 class="view-title">"Organización de guiones"</h1>
-                <p class="view-subtitle">"Bloques Hook, Desarrollo y Cortes/B-roll con cálculo de palabras y PPM."</p>
+                <p class="view-subtitle">"Bloques Hook, Desarrollo y Cortes/B-roll con cálculo de palabras y PPM (Ctrl+S para guardar)."</p>
             </div>
             <div class="toolbar">
+                {move || dirty.get().then(|| view! {
+                    <span class="badge">"Cambios sin guardar"</span>
+                })}
                 <button class="btn" on:click=create_new>"+ Nuevo guion"</button>
                 <button class="btn btn-danger" on:click=delete_current>"Eliminar"</button>
                 <button class="btn" on:click=export_md><IconDownload />" Exportar .md"</button>
@@ -150,7 +219,7 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
             </div>
         </div>
 
-        <div class="script-layout">
+        <div class="script-layout" on:keydown=on_keydown>
             <div class="script-list">
                 {move || scripts.get().into_iter().map(|s| {
                     let s_click = s.clone();
@@ -158,7 +227,10 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
                     view! {
                         <button
                             class=move || if selected_id.get().as_deref() == Some(s_id.as_str()) { "script-item active" } else { "script-item" }
-                            on:click=move |_| apply_doc(&s_click)
+                            on:click=move |_| {
+                                api::clear_draft(DRAFT_KEY_SCRIPT);
+                                apply_doc(&s_click);
+                            }
                         >
                             <strong>{s.title.clone()}</strong>
                             <div class="muted">{format!("{} palabras · {} PPM", s.word_count(), s.target_ppm)}</div>
@@ -184,6 +256,7 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
                             on:input=move |ev| {
                                 if let Ok(v) = event_target_value(&ev).parse::<u32>() {
                                     set_ppm.set(v);
+                                    mark_dirty();
                                 }
                             }
                         />
@@ -192,22 +265,52 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
 
                 <div class="field">
                     <label>"Título del guion"</label>
-                    <input class="input" type="text" prop:value=title on:input=move |ev| set_title.set(event_target_value(&ev)) />
+                    <input
+                        class="input"
+                        type="text"
+                        prop:value=title
+                        on:input=move |ev| {
+                            set_title.set(event_target_value(&ev));
+                            mark_dirty();
+                        }
+                    />
                 </div>
 
                 <div class="field">
                     <label>"Hook"</label>
-                    <textarea class="textarea" prop:value=hook on:input=move |ev| set_hook.set(event_target_value(&ev))></textarea>
+                    <textarea
+                        class="textarea"
+                        prop:value=hook
+                        on:input=move |ev| {
+                            set_hook.set(event_target_value(&ev));
+                            mark_dirty();
+                        }
+                    ></textarea>
                 </div>
 
                 <div class="field">
                     <label>"Desarrollo"</label>
-                    <textarea class="textarea" style="min-height:140px" prop:value=development on:input=move |ev| set_development.set(event_target_value(&ev))></textarea>
+                    <textarea
+                        class="textarea"
+                        style="min-height:140px"
+                        prop:value=development
+                        on:input=move |ev| {
+                            set_development.set(event_target_value(&ev));
+                            mark_dirty();
+                        }
+                    ></textarea>
                 </div>
 
                 <div class="field">
                     <label>"Cortes / B-roll"</label>
-                    <textarea class="textarea" prop:value=cuts on:input=move |ev| set_cuts.set(event_target_value(&ev))></textarea>
+                    <textarea
+                        class="textarea"
+                        prop:value=cuts
+                        on:input=move |ev| {
+                            set_cuts.set(event_target_value(&ev));
+                            mark_dirty();
+                        }
+                    ></textarea>
                 </div>
             </div>
         </div>

@@ -10,8 +10,11 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
-/// Devuelve la ruta canónica de `data/cortes.db` en la raíz del workspace,
-/// evitando crear copias accidentales si el servidor se lanza desde un subdirectorio.
+/// Devuelve la ruta canónica de `cortes.db`:
+/// 1. `ORBIT_DB_PATH` si está definida y no vacía.
+/// 2. En builds release o si no existe la raíz del workspace:
+///    `$XDG_DATA_HOME/orbit-creative/cortes.db` (fallback `~/.local/share/orbit-creative/cortes.db`).
+/// 3. En desarrollo local (debug dentro del workspace): `<workspace>/data/cortes.db`.
 pub fn canonical_db_path() -> PathBuf {
     if let Ok(custom) = std::env::var("ORBIT_DB_PATH") {
         let trimmed = custom.trim();
@@ -19,11 +22,44 @@ pub fn canonical_db_path() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("data")
-        .join("cortes.db")
+
+    let xdg_db = || -> Option<PathBuf> {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("orbit-creative").join("cortes.db"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join(".local")
+                        .join("share")
+                        .join("orbit-creative")
+                        .join("cortes.db"),
+                );
+            }
+        }
+        None
+    };
+
+    #[cfg(not(debug_assertions))]
+    {
+        if let Some(p) = xdg_db() {
+            return p;
+        }
+    }
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    if let Some(root) = workspace_root {
+        if root.join("Cargo.toml").is_file() {
+            return root.join("data").join("cortes.db");
+        }
+    }
+
+    xdg_db().unwrap_or_else(|| PathBuf::from("data").join("cortes.db"))
 }
 
 pub fn init_db(db_path: &str) -> SqlResult<Connection> {
@@ -157,8 +193,16 @@ fn seed_if_empty(conn: &Connection) -> SqlResult<()> {
     if kpi_count == 0 {
         conn.execute(
             "INSERT INTO channel_kpis (id, channel_handle, subscribers, total_views, video_count, avg_ctr, avg_retention_pct, last_synced_at, source)
-             VALUES (1, ?1, 14820, 482900, 46, 6.8, 49.4, NULL, 'seed')",
+             VALUES (1, ?1, 0, 0, 0, 0.0, 0.0, NULL, 'sin_sincronizar')",
             params!["@orbitcr"],
+        )?;
+    } else {
+        // Limpia datos semilla/demo previos para no mostrar métricas falsas.
+        conn.execute(
+            "UPDATE channel_kpis
+             SET subscribers = 0, total_views = 0, video_count = 0, avg_ctr = 0.0, avg_retention_pct = 0.0, last_synced_at = NULL, source = 'sin_sincronizar'
+             WHERE id = 1 AND source IN ('seed', 'youtube_api_ready', 'local_demo')",
+            [],
         )?;
     }
 
@@ -339,6 +383,14 @@ pub fn get_raw_youtube_key(conn: &Connection) -> SqlResult<(String, String)> {
 
 pub fn get_raw_ai_key(conn: &Connection) -> SqlResult<String> {
     conn.query_row("SELECT ai_api_key FROM settings WHERE id = 1", [], |r| r.get(0))
+}
+
+pub fn get_raw_all_settings(conn: &Connection) -> SqlResult<(String, String, String)> {
+    conn.query_row(
+        "SELECT channel_handle, youtube_api_key, ai_api_key FROM settings WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
 }
 
 pub fn update_settings(conn: &Connection, req: UpdateAppSettingsRequest) -> SqlResult<AppSettings> {
@@ -940,11 +992,32 @@ pub fn get_kpis(conn: &Connection) -> SqlResult<ChannelKpis> {
     )
 }
 
-pub fn mark_kpis_synced(conn: &Connection, handle: &str, source: &str) -> SqlResult<ChannelKpis> {
+pub fn update_kpis_from_youtube(
+    conn: &Connection,
+    handle: &str,
+    subscribers: u64,
+    total_views: u64,
+    video_count: u64,
+) -> SqlResult<ChannelKpis> {
     let now = now_iso();
     conn.execute(
-        "UPDATE channel_kpis SET channel_handle = ?1, last_synced_at = ?2, source = ?3 WHERE id = 1",
-        params![handle, now, source],
+        "UPDATE channel_kpis
+         SET channel_handle = ?1,
+             subscribers = ?2,
+             total_views = ?3,
+             video_count = ?4,
+             last_synced_at = ?5,
+             source = 'youtube_api_v3'
+         WHERE id = 1",
+        params![handle, subscribers as i64, total_views as i64, video_count as i64, now],
+    )?;
+    get_kpis(conn)
+}
+
+pub fn mark_kpis_error(conn: &Connection, handle: &str) -> SqlResult<ChannelKpis> {
+    conn.execute(
+        "UPDATE channel_kpis SET channel_handle = ?1, source = 'error_sync' WHERE id = 1",
+        params![handle],
     )?;
     get_kpis(conn)
 }

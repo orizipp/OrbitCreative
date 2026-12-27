@@ -89,6 +89,13 @@ pub struct GenerateIdeasRequest {
     pub count: Option<usize>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerateIdeasResponse {
+    pub ideas: Vec<Idea>,
+    pub source: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoStage {
@@ -509,6 +516,26 @@ pub struct SyncResponse {
     pub kpis: ChannelKpis,
     pub message: String,
     pub configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TestSettingsRequest {
+    pub channel_handle: Option<String>,
+    pub youtube_api_key: Option<String>,
+    pub ai_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionCheck {
+    pub configured: bool,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestSettingsResponse {
+    pub youtube: ConnectionCheck,
+    pub ai: ConnectionCheck,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2,10 +2,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::Deserialize;
-use shared::TitleAngle;
+use shared::{ConnectionCheck, TitleAngle};
 
-const GEMINI_MODEL: &str = "gemini-2.5-flash";
-const OPENAI_MODEL: &str = "gpt-4o-mini";
+const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
+
+fn gemini_model() -> String {
+    std::env::var("GEMINI_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string())
+}
 
 #[derive(Debug, Deserialize)]
 struct GeneratedTitlesJson {
@@ -15,16 +22,33 @@ struct GeneratedTitlesJson {
     tutorial: String,
 }
 
-fn build_prompt(topic: &str) -> String {
-    format!(
-        "Genera exactamente 4 títulos distintos de YouTube en español para el tema: \"{topic}\".\n\
-         Debes devolver ÚNICAMENTE un objeto JSON válido (sin markdown, sin explicación) con estas claves exactas:\n\
-         {{\"curiosidad\":\"...\",\"directo\":\"...\",\"contraste\":\"...\",\"tutorial\":\"...\"}}\n\
-         Reglas:\n\
-         - Cada título debe ser natural, atractivo y menor a 72 caracteres.\n\
-         - NO uses clichés repetitivos como \"Lo que nadie te cuenta sobre\", \"forma lenta vs forma inteligente\", ni \"el secreto\".\n\
-         - Ajusta cada título claramente a su ángulo: curiosidad, directo, contraste, tutorial."
-    )
+#[derive(Debug, Deserialize)]
+struct GeneratedIdeaItem {
+    title: String,
+    description: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeneratedIdeasJson {
+    ideas: Vec<GeneratedIdeaItem>,
+}
+
+pub struct YoutubeChannelStats {
+    pub handle: String,
+    pub subscribers: u64,
+    pub total_views: u64,
+    pub video_count: u64,
+}
+
+fn http_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("No se pudo inicializar el cliente HTTP: {e}"))
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -44,11 +68,85 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     }
 }
 
-fn parse_titles_payload(raw_text: &str) -> Result<Vec<(TitleAngle, String)>, String> {
-    let slice = extract_json_object(raw_text)
-        .ok_or_else(|| "La respuesta de IA no contiene un objeto JSON válido.".to_string())?;
+/// Llama siempre a Google Gemini (`gemini-2.5-flash`) enviando cualquier clave no vacía
+/// mediante la cabecera `x-goog-api-key` (sin filtrar ni desviar por prefijo).
+async fn call_ai_json(
+    api_key: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<(String, String), String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("No hay API Key de Gemini configurada.".to_string());
+    }
+
+    let model = gemini_model();
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    );
+
+    let client = http_client()?;
+    let body = serde_json::json!({
+        "system_instruction": {
+            "parts": [{ "text": system_prompt }]
+        },
+        "contents": [{
+            "parts": [{ "text": user_prompt }]
+        }],
+        "generationConfig": {
+            "temperature": 0.9,
+            "responseMimeType": "application/json"
+        }
+    });
+
+    let resp = client
+        .post(&url)
+        .header("x-goog-api-key", key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Error de red conectando con Gemini: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        let snippet: String = err_text.chars().take(240).collect();
+        return Err(format!("Gemini respondió HTTP {status}: {snippet}"));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Error leyendo JSON de Gemini: {e}"))?;
+    let text = json
+        .pointer("/candidates/0/content/parts/0/text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Gemini no devolvió texto en la respuesta.".to_string())?;
+
+    Ok((text.to_string(), format!("Gemini ({model})")))
+}
+
+pub async fn generate_titles_with_ai(
+    api_key: &str,
+    topic: &str,
+) -> Result<(Vec<(TitleAngle, String)>, String), String> {
+    let system_prompt =
+        "Eres un estratega editorial de YouTube. Respondes solo JSON válido en español.";
+    let user_prompt = format!(
+        "Genera exactamente 4 títulos distintos de YouTube en español para el tema: \"{topic}\".\n\
+         Debes devolver ÚNICAMENTE un objeto JSON válido (sin markdown, sin explicación) con estas claves exactas:\n\
+         {{\"curiosidad\":\"...\",\"directo\":\"...\",\"contraste\":\"...\",\"tutorial\":\"...\"}}\n\
+         Reglas:\n\
+         - Cada título debe ser natural, atractivo y menor a 72 caracteres.\n\
+         - NO uses clichés repetitivos como \"Lo que nadie te cuenta sobre\", \"forma lenta vs forma inteligente\", ni \"el secreto\".\n\
+         - Ajusta cada título claramente a su ángulo: curiosidad, directo, contraste, tutorial."
+    );
+
+    let (raw_text, provider) = call_ai_json(api_key, system_prompt, &user_prompt).await?;
+    let slice = extract_json_object(&raw_text)
+        .ok_or_else(|| "La respuesta de Gemini no contiene un objeto JSON válido.".to_string())?;
     let parsed: GeneratedTitlesJson = serde_json::from_str(slice)
-        .map_err(|e| format!("No se pudo parsear el JSON devuelto por IA: {e}"))?;
+        .map_err(|e| format!("No se pudo parsear el JSON devuelto por Gemini: {e}"))?;
 
     let items = vec![
         (TitleAngle::Curiosidad, parsed.curiosidad.trim().to_string()),
@@ -56,118 +154,72 @@ fn parse_titles_payload(raw_text: &str) -> Result<Vec<(TitleAngle, String)>, Str
         (TitleAngle::Contraste, parsed.contraste.trim().to_string()),
         (TitleAngle::Tutorial, parsed.tutorial.trim().to_string()),
     ];
-
     if items.iter().any(|(_, t)| t.is_empty()) {
-        return Err("La IA devolvió uno o más títulos vacíos.".to_string());
+        return Err("Gemini devolvió uno o más títulos vacíos.".to_string());
     }
-    Ok(items)
+    Ok((items, provider))
 }
 
-/// Llama al proveedor de IA según el formato de la API Key:
-/// - `AIza...` -> Google Gemini (`gemini-2.5-flash`)
-/// - Otras (ej. `sk-...`) -> OpenAI (`gpt-4o-mini`)
-pub async fn generate_titles_with_ai(
+pub async fn generate_ideas_with_ai(
     api_key: &str,
-    topic: &str,
-) -> Result<(Vec<(TitleAngle, String)>, &'static str), String> {
-    let key = api_key.trim();
-    if key.is_empty() {
-        return Err("No hay API Key de IA configurada.".to_string());
-    }
-
-    let client = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("No se pudo inicializar el cliente HTTP: {e}"))?;
-
-    let prompt = build_prompt(topic);
-
-    if key.starts_with("AIza") {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={key}"
-        );
-        let body = serde_json::json!({
-            "contents": [{
-                "parts": [{ "text": prompt }]
-            }],
-            "generationConfig": {
-                "temperature": 0.9,
-                "responseMimeType": "application/json"
-            }
-        });
-
-        let resp = client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Error conectando con Gemini: {e}"))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            let snippet: String = err_text.chars().take(180).collect();
-            return Err(format!("Gemini respondió HTTP {status}: {snippet}"));
-        }
-
-        let json: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Error leyendo JSON de Gemini: {e}"))?;
-        let text = json
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Gemini no devolvió texto en la respuesta.".to_string())?;
-
-        let titles = parse_titles_payload(text)?;
-        Ok((titles, "Gemini (gemini-2.5-flash)"))
+    niche: &str,
+    count: usize,
+    existing_titles: &[String],
+) -> Result<(Vec<(String, String, String, Vec<String>)>, String), String> {
+    let system_prompt =
+        "Eres un productor creativo de canales de YouTube. Respondes solo JSON válido en español.";
+    let prev_block = if existing_titles.is_empty() {
+        "Ninguna todavía.".to_string()
     } else {
-        let body = serde_json::json!({
-            "model": OPENAI_MODEL,
-            "temperature": 0.9,
-            "response_format": { "type": "json_object" },
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Eres un estratega editorial de YouTube. Respondes solo JSON válido en español."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ]
-        });
+        existing_titles
+            .iter()
+            .take(15)
+            .map(|t| format!("- {t}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let user_prompt = format!(
+        "Propón exactamente {count} ideas concretas y originales de videos de YouTube en español para el nicho: \"{niche}\".\n\
+         Tono: directo, práctico y sin relleno.\n\
+         Ideas previas del canal (NO las repitas ni las parafrasees):\n{prev_block}\n\
+         Devuelve ÚNICAMENTE un objeto JSON válido con esta estructura exacta:\n\
+         {{\"ideas\":[{{\"title\":\"...\",\"description\":\"...\",\"category\":\"...\",\"tags\":[\"tag1\",\"tag2\"]}}]}}\n\
+         Reglas:\n\
+         - Evita títulos genéricos o clichés.\n\
+         - Descripción breve y accionable (1-2 frases)."
+    );
 
-        let resp = client
-            .post("https://api.openai.com/v1/chat/completions")
-            .bearer_auth(key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Error conectando con OpenAI: {e}"))?;
+    let (raw_text, provider) = call_ai_json(api_key, system_prompt, &user_prompt).await?;
+    let slice = extract_json_object(&raw_text)
+        .ok_or_else(|| "La respuesta de Gemini no contiene un objeto JSON válido.".to_string())?;
+    let parsed: GeneratedIdeasJson = serde_json::from_str(slice)
+        .map_err(|e| format!("No se pudo parsear el JSON de ideas devuelto por Gemini: {e}"))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            let snippet: String = err_text.chars().take(180).collect();
-            return Err(format!("OpenAI respondió HTTP {status}: {snippet}"));
-        }
+    let items: Vec<_> = parsed
+        .ideas
+        .into_iter()
+        .take(count)
+        .filter(|i| !i.title.trim().is_empty())
+        .map(|i| {
+            let cat = i
+                .category
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| "IA".to_string());
+            let tags = i
+                .tags
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| vec!["ia".to_string(), niche.to_lowercase()]);
+            (i.title.trim().to_string(), i.description.trim().to_string(), cat, tags)
+        })
+        .collect();
 
-        let json: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Error leyendo JSON de OpenAI: {e}"))?;
-        let text = json
-            .pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "OpenAI no devolvió contenido en la respuesta.".to_string())?;
-
-        let titles = parse_titles_payload(text)?;
-        Ok((titles, "OpenAI (gpt-4o-mini)"))
+    if items.is_empty() {
+        return Err("Gemini no devolvió ninguna idea utilizable.".to_string());
     }
+    Ok((items, provider))
 }
 
-/// Variantes locales diversas para fallback limpio cuando no hay API Key o la API falla.
+/// Variantes locales de respaldo para Títulos cuando no hay clave de IA configurada.
 pub fn generate_titles_fallback(topic: &str, seed_hint: usize) -> Vec<(TitleAngle, String)> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -206,4 +258,181 @@ pub fn generate_titles_fallback(topic: &str, seed_hint: usize) -> Vec<(TitleAngl
         (TitleAngle::Contraste, contraste_opts[(idx + 2) % contraste_opts.len()].clone()),
         (TitleAngle::Tutorial, tutorial_opts[(idx + 3) % tutorial_opts.len()].clone()),
     ]
+}
+
+/// Variantes locales de respaldo para Ideas cuando no hay clave de IA configurada.
+pub fn generate_ideas_fallback(niche: &str, count: usize) -> Vec<(String, String)> {
+    let templates = [
+        (
+            format!("3 errores invisibles en {niche} que frenan tu crecimiento"),
+            format!("Análisis directo de los fallos más comunes en {niche} y cómo corregirlos hoy."),
+        ),
+        (
+            format!("Mi flujo real de {niche} en menos de 45 minutos"),
+            format!("Paso a paso cronometrado mostrando atajos y plantillas para {niche}."),
+        ),
+        (
+            format!("Probé un enfoque distinto en {niche} durante 7 días"),
+            format!("Resultados medibles, capturas de retención y lecciones clave sobre {niche}."),
+        ),
+        (
+            format!("Qué cambiaría hoy si empezara desde cero en {niche}"),
+            format!("Hoja de ruta mínima sin equipo caro para destacar en {niche}."),
+        ),
+        (
+            format!("Comparativa real: método rápido vs método completo en {niche}"),
+            format!("Prueba A/B con métricas claras de tiempo, calidad y retención."),
+        ),
+    ];
+    templates.into_iter().take(count).collect()
+}
+
+/// Consulta real a YouTube Data API v3 usando la cabecera `x-goog-api-key`.
+pub async fn fetch_youtube_channel_stats(
+    api_key: &str,
+    handle: &str,
+) -> Result<YoutubeChannelStats, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("No hay YouTube API Key configurada.".to_string());
+    }
+    let clean_handle = handle.trim().trim_start_matches('@');
+    if clean_handle.is_empty() {
+        return Err("El @handle del canal está vacío.".to_string());
+    }
+
+    let client = http_client()?;
+    let url = "https://www.googleapis.com/youtube/v3/channels";
+    let resp = client
+        .get(url)
+        .header("x-goog-api-key", key)
+        .query(&[("part", "snippet,statistics"), ("forHandle", clean_handle)])
+        .send()
+        .await
+        .map_err(|e| format!("Error de red conectando con YouTube Data API: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(240).collect();
+        return Err(format!("YouTube Data API respondió HTTP {status}: {snippet}"));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Error leyendo respuesta JSON de YouTube: {e}"))?;
+
+    let item = json
+        .pointer("/items/0")
+        .ok_or_else(|| format!("No se encontró el canal @{clean_handle} en YouTube Data API."))?;
+
+    let stats = item
+        .get("statistics")
+        .ok_or_else(|| "La respuesta de YouTube no incluyó estadísticas del canal.".to_string())?;
+
+    let parse_u64 = |field: &str| -> u64 {
+        stats
+            .get(field)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+
+    let canonical_handle = item
+        .pointer("/snippet/customUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            if s.starts_with('@') {
+                s.to_string()
+            } else {
+                format!("@{s}")
+            }
+        })
+        .unwrap_or_else(|| format!("@{clean_handle}"));
+
+    Ok(YoutubeChannelStats {
+        handle: canonical_handle,
+        subscribers: parse_u64("subscriberCount"),
+        total_views: parse_u64("viewCount"),
+        video_count: parse_u64("videoCount"),
+    })
+}
+
+pub async fn test_youtube_connection(api_key: &str, handle: &str) -> ConnectionCheck {
+    if api_key.trim().is_empty() {
+        return ConnectionCheck {
+            configured: false,
+            ok: false,
+            message: "Sin configurar.".to_string(),
+        };
+    }
+    match fetch_youtube_channel_stats(api_key, handle).await {
+        Ok(stats) => ConnectionCheck {
+            configured: true,
+            ok: true,
+            message: format!(
+                "Conectado a {} ({} subs, {} videos).",
+                stats.handle, stats.subscribers, stats.video_count
+            ),
+        },
+        Err(err) => ConnectionCheck {
+            configured: true,
+            ok: false,
+            message: err,
+        },
+    }
+}
+
+/// Prueba Gemini directamente usando `x-goog-api-key` sin filtrar por prefijo.
+pub async fn test_ai_connection(api_key: &str) -> ConnectionCheck {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return ConnectionCheck {
+            configured: false,
+            ok: false,
+            message: "Sin configurar.".to_string(),
+        };
+    }
+    let client = match http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            return ConnectionCheck {
+                configured: true,
+                ok: false,
+                message: e,
+            };
+        }
+    };
+
+    let model = gemini_model();
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}");
+
+    match client
+        .get(&url)
+        .header("x-goog-api-key", key)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => ConnectionCheck {
+            configured: true,
+            ok: true,
+            message: format!("Gemini API válida ({model})."),
+        },
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let snippet: String = body.chars().take(240).collect();
+            ConnectionCheck {
+                configured: true,
+                ok: false,
+                message: format!("Gemini respondió HTTP {status}: {snippet}"),
+            }
+        }
+        Err(e) => ConnectionCheck {
+            configured: true,
+            ok: false,
+            message: format!("Error de red con Gemini: {e}"),
+        },
+    }
 }

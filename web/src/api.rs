@@ -3,7 +3,17 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use shared::*;
 
-const API_BASE: &str = "http://127.0.0.1:3000/api";
+const API_BASE: &str = "/api";
+
+async fn extract_error(resp: gloo_net::http::Response) -> String {
+    let status = resp.status();
+    if let Ok(json) = resp.json::<serde_json::Value>().await {
+        if let Some(msg) = json.get("error").and_then(|v| v.as_str()) {
+            return msg.to_string();
+        }
+    }
+    format!("HTTP {status}")
+}
 
 async fn get_json<T: DeserializeOwned>(path: &str) -> Result<T, String> {
     let url = format!("{API_BASE}{path}");
@@ -12,7 +22,7 @@ async fn get_json<T: DeserializeOwned>(path: &str) -> Result<T, String> {
         .await
         .map_err(|e| format!("Error de red: {e}"))?;
     if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(extract_error(resp).await);
     }
     resp.json::<T>()
         .await
@@ -28,7 +38,7 @@ async fn post_json<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> R
         .await
         .map_err(|e| format!("Error de red: {e}"))?;
     if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(extract_error(resp).await);
     }
     resp.json::<T>()
         .await
@@ -44,7 +54,7 @@ async fn put_json<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Re
         .await
         .map_err(|e| format!("Error de red: {e}"))?;
     if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(extract_error(resp).await);
     }
     resp.json::<T>()
         .await
@@ -84,7 +94,7 @@ pub async fn update_idea(id: &str, req: &UpdateIdeaRequest) -> Result<Idea, Stri
 pub async fn delete_idea(id: &str) -> Result<(), String> {
     delete_req(&format!("/ideas/{id}")).await
 }
-pub async fn generate_ideas(req: &GenerateIdeasRequest) -> Result<Vec<Idea>, String> {
+pub async fn generate_ideas(req: &GenerateIdeasRequest) -> Result<GenerateIdeasResponse, String> {
     post_json("/ideas/generate", req).await
 }
 
@@ -172,6 +182,9 @@ pub async fn fetch_settings() -> Result<AppSettings, String> {
 }
 pub async fn update_settings(req: &UpdateAppSettingsRequest) -> Result<AppSettings, String> {
     put_json("/settings", req).await
+}
+pub async fn test_settings(req: &TestSettingsRequest) -> Result<TestSettingsResponse, String> {
+    post_json("/settings/test", req).await
 }
 
 // Import

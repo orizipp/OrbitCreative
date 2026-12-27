@@ -1,6 +1,6 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use shared::{AppSettings, UpdateAppSettingsRequest};
+use shared::{AppSettings, TestSettingsRequest, TestSettingsResponse, UpdateAppSettingsRequest};
 
 use crate::api;
 use crate::icons::*;
@@ -97,10 +97,26 @@ pub fn App() -> impl IntoView {
     let (collapsed, set_collapsed) = signal(false);
     let (show_settings_modal, set_show_settings_modal) = signal(false);
     let (toast, set_toast) = signal(Option::<String>::None);
+    let (toast_seq, set_toast_seq) = signal(0u64);
     let (settings, set_settings) = signal(AppSettings::default());
 
     let notify = Callback::new(move |msg: String| {
+        let next = toast_seq.get_untracked().wrapping_add(1);
+        set_toast_seq.set(next);
         set_toast.set(Some(msg));
+        if let Some(window) = web_sys::window() {
+            use wasm_bindgen::closure::Closure;
+            use wasm_bindgen::JsCast;
+            let cb = Closure::once_into_js(move || {
+                if toast_seq.get_untracked() == next {
+                    set_toast.set(None);
+                }
+            });
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.unchecked_ref(),
+                3500,
+            );
+        }
     });
 
     let load_settings = move || {
@@ -233,6 +249,33 @@ fn SettingsModal(
     let (yt_key, set_yt_key) = signal(String::new());
     let (ai_key, set_ai_key) = signal(String::new());
     let (saving, set_saving) = signal(false);
+    let (testing, set_testing) = signal(false);
+    let (test_result, set_test_result) = signal(Option::<TestSettingsResponse>::None);
+
+    let on_test = move |_| {
+        set_testing.set(true);
+        let req = TestSettingsRequest {
+            channel_handle: {
+                let v = handle.get();
+                if v.trim().is_empty() { None } else { Some(v) }
+            },
+            youtube_api_key: {
+                let v = yt_key.get();
+                if v.trim().is_empty() { None } else { Some(v) }
+            },
+            ai_api_key: {
+                let v = ai_key.get();
+                if v.trim().is_empty() { None } else { Some(v) }
+            },
+        };
+        spawn_local(async move {
+            match api::test_settings(&req).await {
+                Ok(res) => set_test_result.set(Some(res)),
+                Err(e) => notify.run(format!("Error probando conexión: {e}")),
+            }
+            set_testing.set(false);
+        });
+    };
 
     let save = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -327,11 +370,51 @@ fn SettingsModal(
                     />
                 </div>
 
+                {move || test_result.get().map(|res| {
+                    let yt_badge = if !res.youtube.configured {
+                        "badge"
+                    } else if res.youtube.ok {
+                        "badge badge-ok"
+                    } else {
+                        "badge btn-danger"
+                    };
+                    let ai_badge = if !res.ai.configured {
+                        "badge"
+                    } else if res.ai.ok {
+                        "badge badge-ok"
+                    } else {
+                        "badge btn-danger"
+                    };
+                    view! {
+                        <div class="card" style="padding:10px 12px;gap:8px;background:var(--bg)">
+                            <div class="row-between">
+                                <span class="muted" style="font-size:12px">"YouTube API"</span>
+                                <span class=yt_badge>
+                                    {if !res.youtube.configured { "Sin configurar" } else if res.youtube.ok { "OK" } else { "Error" }}
+                                </span>
+                            </div>
+                            <span class="muted" style="font-size:12px">{res.youtube.message}</span>
+                            <div class="row-between" style="margin-top:4px">
+                                <span class="muted" style="font-size:12px">"IA / Gemini"</span>
+                                <span class=ai_badge>
+                                    {if !res.ai.configured { "Sin configurar" } else if res.ai.ok { "OK" } else { "Error" }}
+                                </span>
+                            </div>
+                            <span class="muted" style="font-size:12px">{res.ai.message}</span>
+                        </div>
+                    }
+                })}
+
                 <div class="row-between">
-                    <button type="button" class="btn" on:click=move |_| on_close()>"Cancelar"</button>
-                    <button type="submit" class="btn btn-primary" disabled=saving>
-                        {move || if saving.get() { "Guardando..." } else { "Guardar ajustes" }}
+                    <button type="button" class="btn" disabled=testing on:click=on_test>
+                        {move || if testing.get() { "Probando..." } else { "Probar conexión" }}
                     </button>
+                    <div class="toolbar">
+                        <button type="button" class="btn" on:click=move |_| on_close()>"Cancelar"</button>
+                        <button type="submit" class="btn btn-primary" disabled=saving>
+                            {move || if saving.get() { "Guardando..." } else { "Guardar ajustes" }}
+                        </button>
+                    </div>
                 </div>
             </form>
         </div>

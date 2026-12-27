@@ -74,6 +74,7 @@ async fn main() {
         .route("/youtube/sync", post(sync_youtube))
         // Settings (always masked on GET)
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/settings/test", post(test_settings))
         // Export / Import
         .route("/export/json", get(export_json))
         .route("/export/csv", get(export_csv))
@@ -169,50 +170,81 @@ async fn generate_ideas(
         req.niche.trim().to_string()
     };
     let count = req.count.unwrap_or(3).clamp(1, 5);
-    let templates = [
+
+    let (ai_key, existing_titles) = {
+        let conn = match lock_db(&state) {
+            Ok(c) => c,
+            Err(e) => return e.into_response(),
+        };
+        let key = db::get_raw_ai_key(&conn).unwrap_or_default();
+        let prev: Vec<String> = db::list_ideas(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| i.title)
+            .collect();
+        (key, prev)
+    };
+
+    let (candidates, source, message) = if !ai_key.trim().is_empty() {
+        match ai::generate_ideas_with_ai(&ai_key, &niche, count, &existing_titles).await {
+            Ok((items, provider)) => (
+                items,
+                "ai".to_string(),
+                format!("Ideas generadas con IA ({provider})."),
+            ),
+            Err(err) => {
+                tracing::error!("Error en POST /api/ideas/generate: {err}");
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": err,
+                        "source": "error"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        let fallback_items = ai::generate_ideas_fallback(&niche, count)
+            .into_iter()
+            .map(|(t, d)| (t, d, "Local".to_string(), vec!["local".to_string(), niche.to_lowercase()]))
+            .collect();
         (
-            format!("3 errores invisibles en {niche} que frenan tu crecimiento"),
-            format!("Análisis directo de los fallos más comunes en {niche} y cómo corregirlos hoy."),
-        ),
-        (
-            format!("Mi flujo real de {niche} en menos de 45 minutos"),
-            format!("Paso a paso cronometrado mostrando atajos y plantillas para {niche}."),
-        ),
-        (
-            format!("Probé un enfoque radical en {niche} durante 7 días"),
-            format!("Resultados medibles, capturas de retención y lecciones clave sobre {niche}."),
-        ),
-        (
-            format!("Qué cambiaría hoy si empezara desde cero en {niche}"),
-            format!("Hoja de ruta mínima sin equipo caro para destacar en {niche}."),
-        ),
-        (
-            format!("Comparativa real: método rápido vs método pro en {niche}"),
-            format!("Prueba A/B con métricas claras de tiempo, calidad y retención."),
-        ),
-    ];
+            fallback_items,
+            "fallback".to_string(),
+            "Sin API Key de IA configurada; usando variantes locales.".to_string(),
+        )
+    };
 
     let conn = match lock_db(&state) {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
     let mut created = Vec::new();
-    for (title, description) in templates.into_iter().take(count) {
+    for (title, description, category, tags) in candidates {
         match db::create_idea(
             &conn,
             CreateIdeaRequest {
                 title,
                 description,
-                category: "IA".to_string(),
+                category,
                 status: IdeaStatus::Activa,
-                tags: vec!["ia".to_string(), niche.to_lowercase()],
+                tags,
             },
         ) {
             Ok(idea) => created.push(idea),
             Err(e) => return internal_err(e).into_response(),
         }
     }
-    (StatusCode::CREATED, Json(created)).into_response()
+    (
+        StatusCode::CREATED,
+        Json(GenerateIdeasResponse {
+            ideas: created,
+            source,
+            message,
+        }),
+    )
+        .into_response()
 }
 
 // --- Videos ---
@@ -311,31 +343,38 @@ async fn generate_titles(
         req.topic.trim().to_string()
     };
 
-    // Leer API Key y conteo actual antes de hacer llamadas async externas (sin retener el Mutex).
-    let (ai_key, existing_count) = {
+    let (ai_key, existing_texts) = {
         let conn = match lock_db(&state) {
             Ok(c) => c,
             Err(e) => return e.into_response(),
         };
         let key = db::get_raw_ai_key(&conn).unwrap_or_default();
-        let count = db::list_titles(&conn).map(|l| l.len()).unwrap_or(0);
-        (key, count)
+        let existing: std::collections::HashSet<String> = db::list_titles(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.text.trim().to_lowercase())
+            .collect();
+        (key, existing)
     };
+    let existing_count = existing_texts.len();
 
-    let (generated, source, message) = if !ai_key.trim().is_empty() {
+    let (generated, source, mut message) = if !ai_key.trim().is_empty() {
         match ai::generate_titles_with_ai(&ai_key, &topic).await {
             Ok((titles, provider)) => (
                 titles,
                 "ai".to_string(),
-                format!("4 títulos generados con IA ({provider})."),
+                format!("Títulos generados con IA ({provider})."),
             ),
             Err(err) => {
-                tracing::warn!("Fallback en generate_titles por error de IA: {err}");
-                (
-                    ai::generate_titles_fallback(&topic, existing_count),
-                    "fallback".to_string(),
-                    "IA no disponible; se generaron variantes locales de respaldo.".to_string(),
+                tracing::error!("Error en POST /api/titles/generate: {err}");
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": err,
+                        "source": "error"
+                    })),
                 )
+                    .into_response();
             }
         }
     } else {
@@ -350,8 +389,15 @@ async fn generate_titles(
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
+    let mut seen = existing_texts;
     let mut created = Vec::new();
+    let mut skipped_dups = 0usize;
     for (angle, text) in generated {
+        let normalized = text.trim().to_lowercase();
+        if normalized.is_empty() || !seen.insert(normalized) {
+            skipped_dups += 1;
+            continue;
+        }
         match db::create_title(
             &conn,
             CreateTitleRequest {
@@ -364,6 +410,9 @@ async fn generate_titles(
             Ok(t) => created.push(t),
             Err(e) => return internal_err(e).into_response(),
         }
+    }
+    if skipped_dups > 0 {
+        message = format!("{message} ({skipped_dups} duplicado(s) omitido(s)).");
     }
     (
         StatusCode::CREATED,
@@ -595,32 +644,104 @@ async fn get_kpis(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn sync_youtube(State(state): State<AppState>) -> impl IntoResponse {
-    let conn = match lock_db(&state) {
-        Ok(c) => c,
-        Err(e) => return e.into_response(),
-    };
-    let (handle, yt_key) = match db::get_raw_youtube_key(&conn) {
-        Ok(v) => v,
-        Err(e) => return internal_err(e).into_response(),
-    };
-    let configured = !yt_key.trim().is_empty();
-    let source = if configured { "youtube_api_ready" } else { "local_demo" };
-    match db::mark_kpis_synced(&conn, &handle, source) {
-        Ok(kpis) => {
-            let message = if configured {
-                format!("Sincronización preparada para {handle} (API Key guardada y lista para Slice 1).")
-            } else {
-                "No hay YouTube API Key configurada. Abre 'Configurar API' para añadirla.".to_string()
-            };
-            Json(SyncResponse {
-                kpis,
-                message,
-                configured,
-            })
-            .into_response()
+    let (handle, yt_key) = {
+        let conn = match lock_db(&state) {
+            Ok(c) => c,
+            Err(e) => return e.into_response(),
+        };
+        match db::get_raw_youtube_key(&conn) {
+            Ok(v) => v,
+            Err(e) => return internal_err(e).into_response(),
         }
-        Err(e) => internal_err(e).into_response(),
+    };
+
+    if yt_key.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "No hay YouTube API Key configurada. Abre 'Configurar API' para añadirla.",
+                "configured": false
+            })),
+        )
+            .into_response();
     }
+
+    match ai::fetch_youtube_channel_stats(&yt_key, &handle).await {
+        Ok(stats) => {
+            let conn = match lock_db(&state) {
+                Ok(c) => c,
+                Err(e) => return e.into_response(),
+            };
+            match db::update_kpis_from_youtube(
+                &conn,
+                &stats.handle,
+                stats.subscribers,
+                stats.total_views,
+                stats.video_count,
+            ) {
+                Ok(kpis) => Json(SyncResponse {
+                    kpis,
+                    message: format!(
+                        "Sincronizado {} desde YouTube Data API v3 ({} subs, {} vistas, {} videos).",
+                        stats.handle, stats.subscribers, stats.total_views, stats.video_count
+                    ),
+                    configured: true,
+                })
+                .into_response(),
+                Err(e) => internal_err(e).into_response(),
+            }
+        }
+        Err(err) => {
+            tracing::error!("Error en POST /api/youtube/sync: {err}");
+            if let Ok(conn) = lock_db(&state) {
+                let _ = db::mark_kpis_error(&conn, &handle);
+            }
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": err,
+                    "configured": true
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn test_settings(
+    State(state): State<AppState>,
+    Json(req): Json<TestSettingsRequest>,
+) -> impl IntoResponse {
+    let (saved_handle, saved_yt, saved_ai) = {
+        let conn = match lock_db(&state) {
+            Ok(c) => c,
+            Err(e) => return e.into_response(),
+        };
+        match db::get_raw_all_settings(&conn) {
+            Ok(v) => v,
+            Err(e) => return internal_err(e).into_response(),
+        }
+    };
+
+    let handle = req
+        .channel_handle
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(saved_handle);
+    let yt_key = req
+        .youtube_api_key
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(saved_yt);
+    let ai_key = req
+        .ai_api_key
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(saved_ai);
+
+    let (youtube, ai) = tokio::join!(
+        ai::test_youtube_connection(&yt_key, &handle),
+        ai::test_ai_connection(&ai_key)
+    );
+
+    Json(TestSettingsResponse { youtube, ai }).into_response()
 }
 
 // --- Settings ---

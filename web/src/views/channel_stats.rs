@@ -33,7 +33,10 @@ pub fn ChannelStatsView(
                     set_kpis.set(Some(res.kpis));
                     notify.run(res.message);
                 }
-                Err(e) => notify.run(format!("Error sincronizando YT: {e}")),
+                Err(e) => {
+                    notify.run(format!("Error sincronizando YT: {e}"));
+                    reload();
+                }
             }
             set_syncing.set(false);
         });
@@ -65,43 +68,59 @@ pub fn ChannelStatsView(
         </div>
 
         {move || match kpis.get() {
-            Some(k) => view! {
-                <div class="kpi-grid">
-                    <div class="kpi-card">
-                        <div class="kpi-label">"Suscriptores"</div>
-                        <div class="kpi-value">{k.subscribers.to_string()}</div>
+            Some(k) => {
+                let is_synced = k.source == "youtube_api_v3";
+                let source_badge_class = if is_synced {
+                    "badge badge-ok"
+                } else {
+                    "badge"
+                };
+                let subs_val = if is_synced { k.subscribers.to_string() } else { "—".to_string() };
+                let views_val = if is_synced { k.total_views.to_string() } else { "—".to_string() };
+                let videos_val = if is_synced { k.video_count.to_string() } else { "—".to_string() };
+                let ctr_val = if k.avg_ctr > 0.0 { format!("{:.1}%", k.avg_ctr) } else { "—".to_string() };
+                let ret_val = if k.avg_retention_pct > 0.0 { format!("{:.1}%", k.avg_retention_pct) } else { "—".to_string() };
+                view! {
+                    <div class="kpi-grid">
+                        <div class="kpi-card">
+                            <div class="kpi-label">"Suscriptores"</div>
+                            <div class="kpi-value">{subs_val}</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label">"Vistas totales"</div>
+                            <div class="kpi-value">{views_val}</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label">"Videos publicados"</div>
+                            <div class="kpi-value">{videos_val}</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label">"CTR medio"</div>
+                            <div class="kpi-value">{ctr_val}</div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label">"Retención media"</div>
+                            <div class="kpi-value">{ret_val}</div>
+                        </div>
                     </div>
-                    <div class="kpi-card">
-                        <div class="kpi-label">"Vistas totales"</div>
-                        <div class="kpi-value">{k.total_views.to_string()}</div>
-                    </div>
-                    <div class="kpi-card">
-                        <div class="kpi-label">"Videos publicados"</div>
-                        <div class="kpi-value">{k.video_count.to_string()}</div>
-                    </div>
-                    <div class="kpi-card">
-                        <div class="kpi-label">"CTR medio"</div>
-                        <div class="kpi-value">{format!("{:.1}%", k.avg_ctr)}</div>
-                    </div>
-                    <div class="kpi-card">
-                        <div class="kpi-label">"Retención media"</div>
-                        <div class="kpi-value">{format!("{:.1}%", k.avg_retention_pct)}</div>
-                    </div>
-                </div>
 
-                <div class="card">
-                    <div class="row-between">
-                        <strong>"Estado de sincronización"</strong>
-                        <span class="badge badge-accent">{k.source.clone()}</span>
+                    <div class="card">
+                        <div class="row-between">
+                            <strong>"Estado de sincronización"</strong>
+                            <span class=source_badge_class>{k.source.clone()}</span>
+                        </div>
+                        <p class="muted">
+                            {format!(
+                                "Última sincronización: {}",
+                                k.last_synced_at.clone().unwrap_or_else(|| "Sin sincronizar".to_string())
+                            )}
+                        </p>
+                        <p class="muted">
+                            "CTR y retención media requieren YouTube Analytics OAuth o registro manual en Snapshots; la API pública v3 solo devuelve suscriptores, vistas totales y videos."
+                        </p>
                     </div>
-                    <p class="muted">
-                        {format!(
-                            "Última sincronización: {}",
-                            k.last_synced_at.clone().unwrap_or_else(|| "Pendiente".to_string())
-                        )}
-                    </p>
-                </div>
-            }.into_any(),
+                }.into_any()
+            },
             None => view! { <div class="card muted">"Cargando métricas del canal..."</div> }.into_any(),
         }}
     }

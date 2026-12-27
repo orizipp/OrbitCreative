@@ -3,6 +3,7 @@ mod db;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -14,9 +15,40 @@ use shared::*;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 
+const AI_COOLDOWN_SECS: u64 = 15;
+const YT_SYNC_COOLDOWN_SECS: u64 = 5;
+
 #[derive(Clone)]
 struct AppState {
     conn: Arc<Mutex<Connection>>,
+    last_ai_call: Arc<Mutex<Option<Instant>>>,
+    last_yt_sync: Arc<Mutex<Option<Instant>>>,
+}
+
+fn check_and_stamp_cooldown(slot: &Mutex<Option<Instant>>, cooldown_secs: u64) -> Result<(), u64> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(last) = *guard {
+        let elapsed = now.saturating_duration_since(last);
+        let limit = Duration::from_secs(cooldown_secs);
+        if elapsed < limit {
+            let remaining = (limit - elapsed).as_secs_f64().ceil() as u64;
+            return Err(remaining.max(1));
+        }
+    }
+    *guard = Some(now);
+    Ok(())
+}
+
+fn cooldown_response(retry_after: u64, action: &str) -> axum::response::Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({
+            "error": format!("Espera {retry_after} segundos antes de volver a {action}."),
+            "retry_after": retry_after
+        })),
+    )
+        .into_response()
 }
 
 fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, Json<serde_json::Value>) {
@@ -40,6 +72,8 @@ async fn main() {
         .unwrap_or_else(|e| panic!("No se pudo inicializar SQLite en {db_path_str}: {e}"));
     let state = AppState {
         conn: Arc::new(Mutex::new(conn)),
+        last_ai_call: Arc::new(Mutex::new(None)),
+        last_yt_sync: Arc::new(Mutex::new(None)),
     };
 
     let cors = CorsLayer::new()
@@ -75,6 +109,7 @@ async fn main() {
         // Settings (always masked on GET)
         .route("/settings", get(get_settings).put(put_settings))
         .route("/settings/test", post(test_settings))
+        .route("/usage/ai", get(get_ai_usage))
         // Export / Import
         .route("/export/json", get(export_json))
         .route("/export/csv", get(export_csv))
@@ -171,7 +206,7 @@ async fn generate_ideas(
     };
     let count = req.count.unwrap_or(3).clamp(1, 5);
 
-    let (ai_key, existing_titles) = {
+    let (ai_key, existing_titles, mut ai_calls_today) = {
         let conn = match lock_db(&state) {
             Ok(c) => c,
             Err(e) => return e.into_response(),
@@ -182,10 +217,17 @@ async fn generate_ideas(
             .into_iter()
             .map(|i| i.title)
             .collect();
-        (key, prev)
+        let today = db::get_ai_daily_usage(&conn).map(|u| u.count).unwrap_or(0);
+        (key, prev, today)
     };
 
-    let (candidates, source, message) = if !ai_key.trim().is_empty() {
+    let (candidates, source, mut message) = if !ai_key.trim().is_empty() {
+        if let Err(wait) = check_and_stamp_cooldown(&state.last_ai_call, AI_COOLDOWN_SECS) {
+            return cooldown_response(wait, "generar");
+        }
+        if let Ok(conn) = lock_db(&state) {
+            ai_calls_today = db::increment_ai_daily_usage(&conn).unwrap_or(ai_calls_today + 1);
+        }
         match ai::generate_ideas_with_ai(&ai_key, &niche, count, &existing_titles).await {
             Ok((items, provider)) => (
                 items,
@@ -198,7 +240,9 @@ async fn generate_ideas(
                     StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({
                         "error": err,
-                        "source": "error"
+                        "source": "error",
+                        "retry_after": AI_COOLDOWN_SECS,
+                        "ai_calls_today": ai_calls_today
                     })),
                 )
                     .into_response();
@@ -220,8 +264,18 @@ async fn generate_ideas(
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };
+    let mut seen: std::collections::HashSet<String> = existing_titles
+        .into_iter()
+        .map(|t| t.trim().to_lowercase())
+        .collect();
     let mut created = Vec::new();
+    let mut skipped_dups = 0usize;
     for (title, description, category, tags) in candidates {
+        let normalized = title.trim().to_lowercase();
+        if normalized.is_empty() || !seen.insert(normalized) {
+            skipped_dups += 1;
+            continue;
+        }
         match db::create_idea(
             &conn,
             CreateIdeaRequest {
@@ -236,12 +290,16 @@ async fn generate_ideas(
             Err(e) => return internal_err(e).into_response(),
         }
     }
+    if skipped_dups > 0 {
+        message = format!("{message} ({skipped_dups} duplicado(s) omitido(s)).");
+    }
     (
         StatusCode::CREATED,
         Json(GenerateIdeasResponse {
             ideas: created,
             source,
             message,
+            ai_calls_today,
         }),
     )
         .into_response()
@@ -343,7 +401,7 @@ async fn generate_titles(
         req.topic.trim().to_string()
     };
 
-    let (ai_key, existing_texts) = {
+    let (ai_key, existing_texts, mut ai_calls_today) = {
         let conn = match lock_db(&state) {
             Ok(c) => c,
             Err(e) => return e.into_response(),
@@ -354,11 +412,18 @@ async fn generate_titles(
             .into_iter()
             .map(|t| t.text.trim().to_lowercase())
             .collect();
-        (key, existing)
+        let today = db::get_ai_daily_usage(&conn).map(|u| u.count).unwrap_or(0);
+        (key, existing, today)
     };
     let existing_count = existing_texts.len();
 
     let (generated, source, mut message) = if !ai_key.trim().is_empty() {
+        if let Err(wait) = check_and_stamp_cooldown(&state.last_ai_call, AI_COOLDOWN_SECS) {
+            return cooldown_response(wait, "generar");
+        }
+        if let Ok(conn) = lock_db(&state) {
+            ai_calls_today = db::increment_ai_daily_usage(&conn).unwrap_or(ai_calls_today + 1);
+        }
         match ai::generate_titles_with_ai(&ai_key, &topic).await {
             Ok((titles, provider)) => (
                 titles,
@@ -371,7 +436,9 @@ async fn generate_titles(
                     StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({
                         "error": err,
-                        "source": "error"
+                        "source": "error",
+                        "retry_after": AI_COOLDOWN_SECS,
+                        "ai_calls_today": ai_calls_today
                     })),
                 )
                     .into_response();
@@ -420,6 +487,7 @@ async fn generate_titles(
             titles: created,
             source,
             message,
+            ai_calls_today,
         }),
     )
         .into_response()
@@ -666,6 +734,10 @@ async fn sync_youtube(State(state): State<AppState>) -> impl IntoResponse {
             .into_response();
     }
 
+    if let Err(wait) = check_and_stamp_cooldown(&state.last_yt_sync, YT_SYNC_COOLDOWN_SECS) {
+        return cooldown_response(wait, "sincronizar");
+    }
+
     match ai::fetch_youtube_channel_stats(&yt_key, &handle).await {
         Ok(stats) => {
             let conn = match lock_db(&state) {
@@ -742,6 +814,17 @@ async fn test_settings(
     );
 
     Json(TestSettingsResponse { youtube, ai }).into_response()
+}
+
+async fn get_ai_usage(State(state): State<AppState>) -> impl IntoResponse {
+    let conn = match lock_db(&state) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match db::get_ai_daily_usage(&conn) {
+        Ok(usage) => Json(usage).into_response(),
+        Err(e) => internal_err(e).into_response(),
+    }
 }
 
 // --- Settings ---

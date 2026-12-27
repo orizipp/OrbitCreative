@@ -5,14 +5,94 @@ use shared::*;
 
 const API_BASE: &str = "/api";
 
-async fn extract_error(resp: gloo_net::http::Response) -> String {
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub message: String,
+    pub retry_after: Option<u32>,
+}
+
+async fn extract_api_error(resp: gloo_net::http::Response) -> ApiError {
     let status = resp.status();
     if let Ok(json) = resp.json::<serde_json::Value>().await {
-        if let Some(msg) = json.get("error").and_then(|v| v.as_str()) {
-            return msg.to_string();
+        let message = json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        let retry_after = json
+            .get("retry_after")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        return ApiError {
+            message,
+            retry_after,
+        };
+    }
+    ApiError {
+        message: format!("HTTP {status}"),
+        retry_after: None,
+    }
+}
+
+async fn extract_error(resp: gloo_net::http::Response) -> String {
+    extract_api_error(resp).await.message
+}
+
+async fn post_json_api<B: Serialize, T: DeserializeOwned>(
+    path: &str,
+    body: &B,
+) -> Result<T, ApiError> {
+    let url = format!("{API_BASE}{path}");
+    let resp = Request::post(&url)
+        .json(body)
+        .map_err(|e| ApiError {
+            message: format!("Error serializando: {e}"),
+            retry_after: None,
+        })?
+        .send()
+        .await
+        .map_err(|e| ApiError {
+            message: format!("Error de red: {e}"),
+            retry_after: None,
+        })?;
+    if !resp.ok() {
+        return Err(extract_api_error(resp).await);
+    }
+    resp.json::<T>().await.map_err(|e| ApiError {
+        message: format!("Error JSON: {e}"),
+        retry_after: None,
+    })
+}
+
+/// Inicia una cuenta regresiva por segundo usando `setTimeout` encadenados.
+pub fn start_countdown(set_secs: leptos::prelude::WriteSignal<u32>, seconds: u32) {
+    use leptos::prelude::Set;
+    if seconds == 0 {
+        set_secs.set(0);
+        return;
+    }
+    set_secs.set(seconds);
+    fn tick(set_secs: leptos::prelude::WriteSignal<u32>, current: u32) {
+        if current == 0 {
+            return;
+        }
+        if let Some(window) = web_sys::window() {
+            use wasm_bindgen::closure::Closure;
+            use wasm_bindgen::JsCast;
+            let next = current - 1;
+            let cb = Closure::once_into_js(move || {
+                set_secs.set(next);
+                if next > 0 {
+                    tick(set_secs, next);
+                }
+            });
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.unchecked_ref(),
+                1000,
+            );
         }
     }
-    format!("HTTP {status}")
+    tick(set_secs, seconds);
 }
 
 async fn get_json<T: DeserializeOwned>(path: &str) -> Result<T, String> {
@@ -94,8 +174,10 @@ pub async fn update_idea(id: &str, req: &UpdateIdeaRequest) -> Result<Idea, Stri
 pub async fn delete_idea(id: &str) -> Result<(), String> {
     delete_req(&format!("/ideas/{id}")).await
 }
-pub async fn generate_ideas(req: &GenerateIdeasRequest) -> Result<GenerateIdeasResponse, String> {
-    post_json("/ideas/generate", req).await
+pub async fn generate_ideas(
+    req: &GenerateIdeasRequest,
+) -> Result<GenerateIdeasResponse, ApiError> {
+    post_json_api("/ideas/generate", req).await
 }
 
 // Videos
@@ -118,8 +200,8 @@ pub async fn fetch_titles() -> Result<Vec<TitleCandidate>, String> {
 }
 pub async fn generate_titles(
     req: &GenerateTitlesRequest,
-) -> Result<GenerateTitlesResponse, String> {
-    post_json("/titles/generate", req).await
+) -> Result<GenerateTitlesResponse, ApiError> {
+    post_json_api("/titles/generate", req).await
 }
 pub async fn update_title(id: &str, req: &UpdateTitleRequest) -> Result<TitleCandidate, String> {
     put_json(&format!("/titles/{id}"), req).await
@@ -172,8 +254,12 @@ pub async fn delete_snapshot(id: &str) -> Result<(), String> {
 pub async fn fetch_kpis() -> Result<ChannelKpis, String> {
     get_json("/kpis").await
 }
-pub async fn sync_youtube() -> Result<SyncResponse, String> {
-    post_json("/youtube/sync", &serde_json::json!({})).await
+pub async fn sync_youtube() -> Result<SyncResponse, ApiError> {
+    post_json_api("/youtube/sync", &serde_json::json!({})).await
+}
+
+pub async fn fetch_ai_usage() -> Result<AiUsage, String> {
+    get_json("/usage/ai").await
 }
 
 // Settings

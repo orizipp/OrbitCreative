@@ -13,6 +13,7 @@ pub fn ChannelStatsView(
 ) -> impl IntoView {
     let (kpis, set_kpis) = signal(Option::<ChannelKpis>::None);
     let (syncing, set_syncing) = signal(false);
+    let (cooldown, set_cooldown) = signal(0u32);
 
     let reload = move || {
         spawn_local(async move {
@@ -26,15 +27,22 @@ pub fn ChannelStatsView(
     Effect::new(move |_| reload());
 
     let on_sync = move |_| {
+        if syncing.get() || cooldown.get() > 0 {
+            return;
+        }
         set_syncing.set(true);
         spawn_local(async move {
             match api::sync_youtube().await {
                 Ok(res) => {
                     set_kpis.set(Some(res.kpis));
                     notify.run(res.message);
+                    api::start_countdown(set_cooldown, 5);
                 }
                 Err(e) => {
-                    notify.run(format!("Error sincronizando YT: {e}"));
+                    notify.run(format!("Error sincronizando YT: {}", e.message));
+                    if let Some(wait) = e.retry_after {
+                        api::start_countdown(set_cooldown, wait);
+                    }
                     reload();
                 }
             }
@@ -60,9 +68,21 @@ pub fn ChannelStatsView(
             </div>
             <div class="toolbar">
                 <button class="btn" on:click=move |_| open_settings.run(())><IconSettings />" Configurar API"</button>
-                <button class="btn btn-primary" disabled=syncing on:click=on_sync>
+                <button
+                    class="btn btn-primary"
+                    disabled=move || syncing.get() || (cooldown.get() > 0)
+                    on:click=on_sync
+                >
                     <IconSync />
-                    {move || if syncing.get() { " Sincronizando..." } else { " Sincronizar YT" }}
+                    {move || {
+                        if syncing.get() {
+                            " Sincronizando...".to_string()
+                        } else if cooldown.get() > 0 {
+                            format!(" Espera {}s...", cooldown.get())
+                        } else {
+                            " Sincronizar YT".to_string()
+                        }
+                    }}
                 </button>
             </div>
         </div>

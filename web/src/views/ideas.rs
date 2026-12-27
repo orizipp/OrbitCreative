@@ -22,12 +22,18 @@ pub fn IdeasView(notify: Callback<String>) -> impl IntoView {
     let (filter, set_filter) = signal(IdeaFilter::Activas);
     let (show_new, set_show_new) = signal(false);
     let (show_ai, set_show_ai) = signal(false);
+    let (ai_generating, set_ai_generating) = signal(false);
+    let (ai_cooldown, set_ai_cooldown) = signal(0u32);
+    let (ai_calls_today, set_ai_calls_today) = signal(0u64);
 
     let reload = move || {
         spawn_local(async move {
             match api::fetch_ideas().await {
                 Ok(list) => set_ideas.set(list),
                 Err(e) => notify.run(format!("Error cargando ideas: {e}")),
+            }
+            if let Ok(usage) = api::fetch_ai_usage().await {
+                set_ai_calls_today.set(usage.count);
             }
         });
     };
@@ -55,7 +61,27 @@ pub fn IdeasView(notify: Callback<String>) -> impl IntoView {
                 <p class="view-subtitle">"Captura, filtra y prioriza tus próximos videos."</p>
             </div>
             <div class="toolbar">
-                <button class="btn" on:click=move |_| set_show_ai.set(true)><IconSparkle />" Generar con IA"</button>
+                <span class="badge">{move || format!("Llamadas IA hoy: {}", ai_calls_today.get())}</span>
+                <button
+                    class="btn"
+                    disabled=move || ai_generating.get() || (ai_cooldown.get() > 0)
+                    on:click=move |_| {
+                        if !ai_generating.get() && ai_cooldown.get() == 0 {
+                            set_show_ai.set(true);
+                        }
+                    }
+                >
+                    <IconSparkle />
+                    {move || {
+                        if ai_generating.get() {
+                            " Generando...".to_string()
+                        } else if ai_cooldown.get() > 0 {
+                            format!(" Espera {}s...", ai_cooldown.get())
+                        } else {
+                            " Generar con IA".to_string()
+                        }
+                    }}
+                </button>
                 <button class="btn btn-primary" on:click=move |_| set_show_new.set(true)>"+ Nueva idea"</button>
             </div>
         </div>
@@ -161,7 +187,16 @@ pub fn IdeasView(notify: Callback<String>) -> impl IntoView {
         })}
 
         {move || show_ai.get().then(|| view! {
-            <GenerateIdeasModal on_close=move || set_show_ai.set(false) on_saved=reload notify=notify />
+            <GenerateIdeasModal
+                on_close=move || set_show_ai.set(false)
+                on_saved=reload
+                notify=notify
+                generating=ai_generating
+                set_generating=set_ai_generating
+                cooldown=ai_cooldown
+                set_cooldown=set_ai_cooldown
+                set_ai_calls_today=set_ai_calls_today
+            />
         })}
     }
 }
@@ -240,12 +275,21 @@ fn GenerateIdeasModal(
     on_close: impl Fn() + 'static + Copy,
     on_saved: impl Fn() + 'static + Copy,
     notify: Callback<String>,
+    generating: ReadSignal<bool>,
+    set_generating: WriteSignal<bool>,
+    cooldown: ReadSignal<u32>,
+    set_cooldown: WriteSignal<u32>,
+    set_ai_calls_today: WriteSignal<u64>,
 ) -> impl IntoView {
     let (niche, set_niche) = signal("edición de video".to_string());
     let (count, set_count) = signal(3usize);
 
     let submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if generating.get() || cooldown.get() > 0 {
+            return;
+        }
+        set_generating.set(true);
         let req = GenerateIdeasRequest {
             niche: niche.get(),
             count: Some(count.get()),
@@ -253,12 +297,22 @@ fn GenerateIdeasModal(
         spawn_local(async move {
             match api::generate_ideas(&req).await {
                 Ok(res) => {
+                    set_ai_calls_today.set(res.ai_calls_today);
                     notify.run(res.message);
                     on_saved();
                     on_close();
+                    api::start_countdown(set_cooldown, 15);
                 }
-                Err(e) => notify.run(format!("Error generando ideas: {e}")),
+                Err(e) => {
+                    notify.run(format!("Error generando ideas: {}", e.message));
+                    let wait = e.retry_after.unwrap_or(15);
+                    api::start_countdown(set_cooldown, wait);
+                    if let Ok(usage) = api::fetch_ai_usage().await {
+                        set_ai_calls_today.set(usage.count);
+                    }
+                }
             }
+            set_generating.set(false);
         });
     };
 
@@ -269,7 +323,7 @@ fn GenerateIdeasModal(
                     <h3>"Generar ideas con IA"</h3>
                     <button type="button" class="btn btn-ghost btn-sm" aria-label="Cerrar" on:click=move |_| on_close()><IconClose /></button>
                 </div>
-                <p class="muted">"En Slice 0 genera propuestas estructuradas localmente; en Slice 1 usará tu API Key de IA configurada en Ajustes."</p>
+                <p class="muted">"Usa tu API Key de Gemini configurada en Ajustes. Si no hay clave, genera variantes locales."</p>
                 <div class="field">
                     <label>"Tema o nicho"</label>
                     <input class="input" type="text" prop:value=niche on:input=move |ev| set_niche.set(event_target_value(&ev)) />
@@ -291,7 +345,21 @@ fn GenerateIdeasModal(
                 </div>
                 <div class="row-between">
                     <button type="button" class="btn" on:click=move |_| on_close()>"Cancelar"</button>
-                    <button type="submit" class="btn btn-primary">"Generar y guardar"</button>
+                    <button
+                        type="submit"
+                        class="btn btn-primary"
+                        disabled=move || generating.get() || (cooldown.get() > 0)
+                    >
+                        {move || {
+                            if generating.get() {
+                                "Generando...".to_string()
+                            } else if cooldown.get() > 0 {
+                                format!("Espera {}s...", cooldown.get())
+                            } else {
+                                "Generar y guardar".to_string()
+                            }
+                        }}
+                    </button>
                 </div>
             </form>
         </div>

@@ -169,6 +169,11 @@ pub fn init_db(db_path: &str) -> SqlResult<Connection> {
             ai_api_key TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS ai_daily_usage (
+            date TEXT PRIMARY KEY,
+            count INTEGER NOT NULL DEFAULT 0
+        );
         ",
     )?;
 
@@ -1034,4 +1039,39 @@ pub fn build_export_bundle(conn: &Connection) -> SqlResult<ExportBundle> {
         kpis: get_kpis(conn).ok(),
         settings: get_settings_public(conn)?,
     })
+}
+
+// --- AI Daily Usage (informativo, no bloqueante) ---
+pub fn today_date() -> String {
+    Utc::now().format("%Y-%m-%d").to_string()
+}
+
+pub fn get_ai_daily_usage(conn: &Connection) -> SqlResult<AiUsage> {
+    let date = today_date();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count FROM ai_daily_usage WHERE date = ?1",
+            params![&date],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(AiUsage {
+        date,
+        count: count.max(0) as u64,
+    })
+}
+
+pub fn increment_ai_daily_usage(conn: &Connection) -> SqlResult<u64> {
+    let date = today_date();
+    conn.execute(
+        "INSERT INTO ai_daily_usage (date, count) VALUES (?1, 1)
+         ON CONFLICT(date) DO UPDATE SET count = count + 1",
+        params![&date],
+    )?;
+    let count: i64 = conn.query_row(
+        "SELECT count FROM ai_daily_usage WHERE date = ?1",
+        params![&date],
+        |r| r.get(0),
+    )?;
+    Ok(count.max(0) as u64)
 }

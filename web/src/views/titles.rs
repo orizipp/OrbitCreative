@@ -13,6 +13,8 @@ pub fn TitlesView(notify: Callback<String>) -> impl IntoView {
     let (titles, set_titles) = signal(Vec::<TitleCandidate>::new());
     let (topic, set_topic) = signal(initial_topic);
     let (generating, set_generating) = signal(false);
+    let (cooldown, set_cooldown) = signal(0u32);
+    let (ai_calls_today, set_ai_calls_today) = signal(0u64);
     let (origin_notice, set_origin_notice) = signal(Option::<(String, String)>::None);
 
     let reload = move || {
@@ -21,6 +23,9 @@ pub fn TitlesView(notify: Callback<String>) -> impl IntoView {
                 Ok(list) => set_titles.set(list),
                 Err(e) => notify.run(format!("Error cargando títulos: {e}")),
             }
+            if let Ok(usage) = api::fetch_ai_usage().await {
+                set_ai_calls_today.set(usage.count);
+            }
         });
     };
 
@@ -28,7 +33,7 @@ pub fn TitlesView(notify: Callback<String>) -> impl IntoView {
 
     let on_generate = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        if generating.get() {
+        if generating.get() || cooldown.get() > 0 {
             return;
         }
         set_generating.set(true);
@@ -41,11 +46,20 @@ pub fn TitlesView(notify: Callback<String>) -> impl IntoView {
                 Ok(res) => {
                     api::clear_draft(DRAFT_KEY_TITLES);
                     set_topic.set(String::new());
+                    set_ai_calls_today.set(res.ai_calls_today);
                     set_origin_notice.set(Some((res.source.clone(), res.message.clone())));
                     reload();
                     notify.run(res.message);
+                    api::start_countdown(set_cooldown, 15);
                 }
-                Err(e) => notify.run(format!("Error: {e}")),
+                Err(e) => {
+                    notify.run(format!("Error: {}", e.message));
+                    let wait = e.retry_after.unwrap_or(15);
+                    api::start_countdown(set_cooldown, wait);
+                    if let Ok(usage) = api::fetch_ai_usage().await {
+                        set_ai_calls_today.set(usage.count);
+                    }
+                }
             }
             set_generating.set(false);
         });
@@ -58,6 +72,7 @@ pub fn TitlesView(notify: Callback<String>) -> impl IntoView {
                 <p class="view-subtitle">"Organizado en 4 ángulos: Curiosidad, Directo, Contraste y Tutorial."</p>
             </div>
             <form class="inline-form" on:submit=on_generate>
+                <span class="badge">{move || format!("Llamadas IA hoy: {}", ai_calls_today.get())}</span>
                 <input
                     class="input"
                     style="width:260px"
@@ -70,8 +85,20 @@ pub fn TitlesView(notify: Callback<String>) -> impl IntoView {
                         set_topic.set(val);
                     }
                 />
-                <button type="submit" class="btn btn-primary" disabled=generating>
-                    {move || if generating.get() { "Generando..." } else { "Generar 4 ángulos" }}
+                <button
+                    type="submit"
+                    class="btn btn-primary"
+                    disabled=move || generating.get() || (cooldown.get() > 0)
+                >
+                    {move || {
+                        if generating.get() {
+                            "Generando...".to_string()
+                        } else if cooldown.get() > 0 {
+                            format!("Espera {}s...", cooldown.get())
+                        } else {
+                            "Generar 4 ángulos".to_string()
+                        }
+                    }}
                 </button>
             </form>
         </div>

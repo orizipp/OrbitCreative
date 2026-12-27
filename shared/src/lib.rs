@@ -94,6 +94,8 @@ pub struct GenerateIdeasResponse {
     pub ideas: Vec<Idea>,
     pub source: String,
     pub message: String,
+    #[serde(default)]
+    pub ai_calls_today: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -299,6 +301,14 @@ pub struct GenerateTitlesResponse {
     pub titles: Vec<TitleCandidate>,
     pub source: String,
     pub message: String,
+    #[serde(default)]
+    pub ai_calls_today: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AiUsage {
+    pub date: String,
+    pub count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

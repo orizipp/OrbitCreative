@@ -214,8 +214,13 @@ fn NewIdeaModal(
 
     let submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        let title_value = title.get().trim().to_string();
+        if title_value.is_empty() {
+            notify.run("El título es obligatorio.".to_string());
+            return;
+        }
         let req = CreateIdeaRequest {
-            title: title.get(),
+            title: title_value,
             description: desc.get(),
             category: cat.get(),
             status: IdeaStatus::Activa,
@@ -240,26 +245,28 @@ fn NewIdeaModal(
 
     view! {
         <div class="modal-backdrop">
-            <form class="modal" on:submit=submit>
+            <form class="modal modal-idea" on:submit=submit>
                 <div class="modal-header">
                     <h3>"Nueva idea"</h3>
                     <button type="button" class="btn btn-ghost btn-sm" aria-label="Cerrar" on:click=move |_| on_close()><IconClose /></button>
                 </div>
-                <div class="field">
-                    <label>"Título"</label>
-                    <input class="input" type="text" required prop:value=title on:input=move |ev| set_title.set(event_target_value(&ev)) />
-                </div>
-                <div class="field">
-                    <label>"Descripción"</label>
-                    <textarea class="textarea" prop:value=desc on:input=move |ev| set_desc.set(event_target_value(&ev))></textarea>
-                </div>
-                <div class="field">
-                    <label>"Categoría"</label>
-                    <input class="input" type="text" prop:value=cat on:input=move |ev| set_cat.set(event_target_value(&ev)) />
-                </div>
-                <div class="field">
-                    <label>"Etiquetas (separadas por coma)"</label>
-                    <input class="input" type="text" placeholder="edicion, audio, hook" prop:value=tags on:input=move |ev| set_tags.set(event_target_value(&ev)) />
+                <div class="modal-body">
+                    <div class="field">
+                        <label>"Título"</label>
+                        <input class="input" type="text" required minlength="1" autocomplete="off" prop:value=title on:input=move |ev| set_title.set(event_target_value(&ev)) />
+                    </div>
+                    <div class="field">
+                        <label>"Descripción"</label>
+                        <textarea class="textarea textarea-bounded" rows="4" prop:value=desc on:input=move |ev| set_desc.set(event_target_value(&ev))></textarea>
+                    </div>
+                    <div class="field">
+                        <label>"Categoría"</label>
+                        <input class="input" type="text" prop:value=cat on:input=move |ev| set_cat.set(event_target_value(&ev)) />
+                    </div>
+                    <div class="field">
+                        <label>"Etiquetas (separadas por coma)"</label>
+                        <input class="input" type="text" placeholder="edicion, audio, hook" prop:value=tags on:input=move |ev| set_tags.set(event_target_value(&ev)) />
+                    </div>
                 </div>
                 <div class="row-between">
                     <button type="button" class="btn" on:click=move |_| on_close()>"Cancelar"</button>

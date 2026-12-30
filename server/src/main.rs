@@ -65,8 +65,13 @@ fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, Json<serde_json::V
     )
 }
 
-fn lock_db(state: &AppState) -> Result<std::sync::MutexGuard<'_, Connection>, (StatusCode, Json<serde_json::Value>)> {
-    state.conn.lock().map_err(|_| internal_err("Database lock poisoned"))
+fn lock_db(
+    state: &AppState,
+) -> Result<std::sync::MutexGuard<'_, Connection>, (StatusCode, Json<serde_json::Value>)> {
+    state
+        .conn
+        .lock()
+        .map_err(|_| internal_err("Database lock poisoned"))
 }
 
 fn resolve_dist_dir() -> std::path::PathBuf {
@@ -146,11 +151,15 @@ async fn main() {
         .route("/titles/{id}", put(put_title).delete(delete_title))
         // Scripts
         .route("/scripts", get(get_scripts).post(post_script))
+        .route("/scripts/generate", post(generate_scripts))
         .route("/scripts/{id}", put(put_script).delete(delete_script))
         .route("/scripts/{id}/markdown", get(get_script_markdown))
         // Checklists
         .route("/checklists", get(get_checklists).post(post_checklist))
-        .route("/checklists/{id}", put(put_checklist).delete(delete_checklist))
+        .route(
+            "/checklists/{id}",
+            put(put_checklist).delete(delete_checklist),
+        )
         // Snapshots & KPIs
         .route("/snapshots", get(get_snapshots).post(post_snapshot))
         .route("/snapshots/{id}", axum::routing::delete(delete_snapshot))
@@ -163,6 +172,7 @@ async fn main() {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/settings/test", post(test_settings))
         .route("/usage/ai", get(get_ai_usage))
+        .route("/help/chat", post(support_chat))
         // Export / Import
         .route("/export/json", get(export_json))
         .route("/export/csv", get(export_csv))
@@ -177,12 +187,19 @@ async fn main() {
         .layer(cors)
         .with_state(state);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+    let port: u16 = std::env::var("ORBIT_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(3000);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tracing::info!("Orbit Creative server escuchando en http://{addr} (DB: {db_path_str})");
     let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .expect("No se pudo enlazar 127.0.0.1:3000");
-    axum::serve(listener, app).await.expect("Error en servidor Axum");
+        .unwrap_or_else(|e| panic!("No se pudo enlazar {addr}: {e}"));
+    axum::serve(listener, app)
+        .await
+        .expect("Error en servidor Axum");
 }
 
 async fn health() -> impl IntoResponse {
@@ -206,7 +223,11 @@ async fn post_idea(
     Json(req): Json<CreateIdeaRequest>,
 ) -> impl IntoResponse {
     if req.title.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El título es obligatorio" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "El título es obligatorio" })),
+        )
+            .into_response();
     }
     let conn = match lock_db(&state) {
         Ok(c) => c,
@@ -302,7 +323,14 @@ async fn generate_ideas(
     } else {
         let fallback_items = ai::generate_ideas_fallback(&niche, count)
             .into_iter()
-            .map(|(t, d)| (t, d, "Local".to_string(), vec!["local".to_string(), niche.to_lowercase()]))
+            .map(|(t, d)| {
+                (
+                    t,
+                    d,
+                    "Local".to_string(),
+                    vec!["local".to_string(), niche.to_lowercase()],
+                )
+            })
             .collect();
         (
             fallback_items,
@@ -373,7 +401,11 @@ async fn post_video(
     Json(req): Json<CreateVideoRequest>,
 ) -> impl IntoResponse {
     if req.title.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El título es obligatorio" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "El título es obligatorio" })),
+        )
+            .into_response();
     }
     let conn = match lock_db(&state) {
         Ok(c) => c,
@@ -430,7 +462,11 @@ async fn post_title(
     Json(req): Json<CreateTitleRequest>,
 ) -> impl IntoResponse {
     if req.text.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El texto es obligatorio" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "El texto es obligatorio" })),
+        )
+            .into_response();
     }
     let conn = match lock_db(&state) {
         Ok(c) => c,
@@ -584,12 +620,102 @@ async fn get_scripts(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
+async fn generate_scripts(
+    State(state): State<AppState>,
+    Json(req): Json<GenerateScriptsRequest>,
+) -> impl IntoResponse {
+    let target_ppm = req.target_ppm.unwrap_or(155).clamp(60, 300);
+    let min_chars = req.min_chars.unwrap_or(850).clamp(200, 4000);
+    let count = req.count.unwrap_or(3).clamp(1, 5);
+
+    let (ai_key, mut ai_calls_today) = {
+        let conn = match lock_db(&state) {
+            Ok(c) => c,
+            Err(e) => return e.into_response(),
+        };
+        let key = db::get_raw_ai_key(&conn).unwrap_or_default();
+        let today = db::get_ai_daily_usage(&conn).map(|u| u.count).unwrap_or(0);
+        (key, today)
+    };
+
+    let (variations, source, message) = if !ai_key.trim().is_empty() {
+        if let Err(wait) = check_and_stamp_cooldown(&state.last_ai_call, AI_COOLDOWN_SECS) {
+            return cooldown_response(wait, "generar");
+        }
+        if let Ok(conn) = lock_db(&state) {
+            ai_calls_today = db::increment_ai_daily_usage(&conn).unwrap_or(ai_calls_today + 1);
+        }
+        match ai::generate_scripts_with_ai(
+            &ai_key,
+            &req.title,
+            &req.hook,
+            &req.development,
+            &req.cuts_broll,
+            target_ppm,
+            min_chars,
+            count,
+        )
+        .await
+        {
+            Ok((items, provider)) => (
+                items,
+                "ai".to_string(),
+                format!("Variaciones generadas con IA ({provider})."),
+            ),
+            Err(err) => {
+                tracing::error!("Error en POST /api/scripts/generate: {err}");
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": err,
+                        "source": "error",
+                        "retry_after": AI_COOLDOWN_SECS,
+                        "ai_calls_today": ai_calls_today
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        (
+            ai::generate_scripts_fallback(
+                &req.title,
+                &req.hook,
+                &req.development,
+                &req.cuts_broll,
+                target_ppm,
+                min_chars,
+                count,
+            ),
+            "fallback".to_string(),
+            "Sin API Key de IA configurada; usando variaciones locales.".to_string(),
+        )
+    };
+
+    (
+        StatusCode::CREATED,
+        Json(GenerateScriptsResponse {
+            variations,
+            source,
+            message,
+            ai_calls_today,
+            target_words: target_ppm,
+            min_chars,
+        }),
+    )
+        .into_response()
+}
+
 async fn post_script(
     State(state): State<AppState>,
     Json(req): Json<CreateScriptRequest>,
 ) -> impl IntoResponse {
     if req.title.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El título es obligatorio" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "El título es obligatorio" })),
+        )
+            .into_response();
     }
     let conn = match lock_db(&state) {
         Ok(c) => c,
@@ -640,7 +766,10 @@ async fn get_script_markdown(
     match db::list_scripts(&conn) {
         Ok(items) => match items.into_iter().find(|s| s.id == id) {
             Some(s) => (
-                [(header::CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8"))],
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/markdown; charset=utf-8"),
+                )],
                 s.to_markdown(),
             )
                 .into_response(),
@@ -667,7 +796,11 @@ async fn post_checklist(
     Json(req): Json<CreateChecklistRequest>,
 ) -> impl IntoResponse {
     if req.video_title.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "El título del video es obligatorio" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "El título del video es obligatorio" })),
+        )
+            .into_response();
     }
     let conn = match lock_db(&state) {
         Ok(c) => c,
@@ -905,7 +1038,8 @@ async fn sync_youtube_videos(State(state): State<AppState>) -> impl IntoResponse
             .into_response();
     }
 
-    if let Err(wait) = check_and_stamp_cooldown(&state.last_yt_videos_sync, YT_VIDEOS_COOLDOWN_SECS) {
+    if let Err(wait) = check_and_stamp_cooldown(&state.last_yt_videos_sync, YT_VIDEOS_COOLDOWN_SECS)
+    {
         return cooldown_response(wait, "sincronizar videos");
     }
 
@@ -977,6 +1111,84 @@ async fn test_settings(
     Json(TestSettingsResponse { youtube, ai }).into_response()
 }
 
+async fn support_chat(
+    State(state): State<AppState>,
+    Json(req): Json<SupportChatRequest>,
+) -> impl IntoResponse {
+    let messages: Vec<SupportChatMessage> = req
+        .messages
+        .into_iter()
+        .filter(|m| !m.content.trim().is_empty() && (m.role == "user" || m.role == "assistant"))
+        .collect();
+
+    if messages.len() > 40 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Demasiados mensajes en esta conversación." })),
+        )
+            .into_response();
+    }
+    let Some(last) = messages.last() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Escribe una pregunta para el asistente." })),
+        )
+            .into_response();
+    };
+    if last.role != "user" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "El último mensaje debe ser del usuario." })),
+        )
+            .into_response();
+    }
+    let question = last.content.trim().to_string();
+
+    let ai_key = {
+        let conn = match lock_db(&state) {
+            Ok(c) => c,
+            Err(e) => return e.into_response(),
+        };
+        db::get_raw_ai_key(&conn).unwrap_or_default()
+    };
+
+    if ai_key.trim().is_empty() {
+        return Json(SupportChatResponse {
+            reply: ai::support_chat_fallback(&question),
+            source: "fallback".to_string(),
+            message: "Sin API Key de IA configurada; respondiendo con la guía local.".to_string(),
+        })
+        .into_response();
+    }
+
+    match ai::support_chat_with_ai(&ai_key, &messages).await {
+        Ok((reply, provider)) => Json(SupportChatResponse {
+            reply,
+            source: "ai".to_string(),
+            message: format!("Respuesta generada con IA ({provider})."),
+        })
+        .into_response(),
+        Err(err) => {
+            tracing::error!("Error en POST /api/help/chat: {err}");
+            let clean = if err.contains("HTTP 429") {
+                "Gemini alcanzó el límite o la cuota."
+            } else if err.contains("Error de red") {
+                "No hay conexión con Gemini. Revisa tu internet."
+            } else if err.contains("HTTP 401") || err.contains("HTTP 403") {
+                "La API Key de Gemini no es válida o no tiene permisos."
+            } else {
+                "No se pudo consultar Gemini."
+            };
+            Json(SupportChatResponse {
+                reply: ai::support_chat_fallback(&question),
+                source: "fallback".to_string(),
+                message: format!("{clean} Respondiendo con la guía local."),
+            })
+            .into_response()
+        }
+    }
+}
+
 async fn get_ai_usage(State(state): State<AppState>) -> impl IntoResponse {
     let conn = match lock_db(&state) {
         Ok(c) => c,
@@ -1025,10 +1237,15 @@ async fn export_json(State(state): State<AppState>) -> impl IntoResponse {
             let body = serde_json::to_string_pretty(&bundle).unwrap_or_default();
             (
                 [
-                    (header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8")),
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json; charset=utf-8"),
+                    ),
                     (
                         header::CONTENT_DISPOSITION,
-                        HeaderValue::from_static("attachment; filename=\"orbit-creative-export.json\""),
+                        HeaderValue::from_static(
+                            "attachment; filename=\"orbit-creative-export.json\"",
+                        ),
                     ),
                 ],
                 body,
@@ -1074,10 +1291,15 @@ async fn export_csv(State(state): State<AppState>) -> impl IntoResponse {
             }
             (
                 [
-                    (header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8")),
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/csv; charset=utf-8"),
+                    ),
                     (
                         header::CONTENT_DISPOSITION,
-                        HeaderValue::from_static("attachment; filename=\"orbit-creative-snapshots.csv\""),
+                        HeaderValue::from_static(
+                            "attachment; filename=\"orbit-creative-snapshots.csv\"",
+                        ),
                     ),
                 ],
                 out,

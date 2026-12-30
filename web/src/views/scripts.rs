@@ -1,12 +1,29 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
-use shared::{CreateScriptRequest, ScriptDoc, UpdateScriptRequest};
+use shared::{
+    CreateScriptRequest, GenerateScriptsRequest, ScriptDoc, ScriptVariation, UpdateScriptRequest,
+};
 
 use crate::api;
-use crate::icons::IconDownload;
+use crate::icons::{IconDownload, IconSparkle};
 
-const DRAFT_KEY_SCRIPT: &str = "orbit_draft_script";
+pub(crate) const DRAFT_KEY_SCRIPT: &str = "orbit_draft_script";
+
+fn spoken_words_text(hook: &str, development: &str) -> usize {
+    hook.split_whitespace().count() + development.split_whitespace().count()
+}
+
+fn spoken_chars_text(hook: &str, development: &str) -> usize {
+    let h = hook.trim();
+    let d = development.trim();
+    match (h.is_empty(), d.is_empty()) {
+        (true, true) => 0,
+        (true, false) => d.chars().count(),
+        (false, true) => h.chars().count(),
+        (false, false) => h.chars().count() + 1 + d.chars().count(),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ScriptDraft {
@@ -19,7 +36,7 @@ struct ScriptDraft {
 }
 
 #[component]
-pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
+pub fn ScriptsView(notify: Callback<String>, set_leave_guard: WriteSignal<bool>) -> impl IntoView {
     let (scripts, set_scripts) = signal(Vec::<ScriptDoc>::new());
     let (selected_id, set_selected_id) = signal(Option::<String>::None);
     let (title, set_title) = signal(String::new());
@@ -28,9 +45,22 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
     let (cuts, set_cuts) = signal(String::new());
     let (ppm, set_ppm) = signal(155u32);
     let (dirty, set_dirty) = signal(false);
+    let (min_chars, set_min_chars) = signal(850u32);
+    let (ai_variations, set_ai_variations) = signal(Vec::<ScriptVariation>::new());
+    let (ai_source, set_ai_source) = signal(Option::<(String, String)>::None);
+    let (ai_generating, set_ai_generating) = signal(false);
+    let (ai_cooldown, set_ai_cooldown) = signal(0u32);
+    let (ai_calls_today, set_ai_calls_today) = signal(0u64);
+
+    let guard_active = move || dirty.get() || !ai_variations.get().is_empty();
+    Effect::new(move |_| {
+        set_leave_guard.set(guard_active());
+    });
 
     let persist_draft = move || {
-        let Some(id) = selected_id.get_untracked() else { return };
+        let Some(id) = selected_id.get_untracked() else {
+            return;
+        };
         let draft = ScriptDraft {
             id,
             title: title.get_untracked(),
@@ -87,6 +117,9 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
                 }
                 Err(e) => notify.run(format!("Error cargando guiones: {e}")),
             }
+            if let Ok(usage) = api::fetch_ai_usage().await {
+                set_ai_calls_today.set(usage.count);
+            }
         });
     };
 
@@ -130,7 +163,9 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
     };
 
     let do_save = move || {
-        let Some(id) = selected_id.get_untracked() else { return };
+        let Some(id) = selected_id.get_untracked() else {
+            return;
+        };
         let req = UpdateScriptRequest {
             title: Some(title.get_untracked()),
             hook: Some(hook.get_untracked()),
@@ -175,6 +210,43 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
                 }
                 Err(e) => notify.run(format!("Error eliminando guion: {e}")),
             }
+        });
+    };
+
+    let generate_ai = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if ai_generating.get() || ai_cooldown.get() > 0 {
+            return;
+        }
+        set_ai_generating.set(true);
+        let req = GenerateScriptsRequest {
+            title: title.get(),
+            hook: hook.get(),
+            development: development.get(),
+            cuts_broll: cuts.get(),
+            target_ppm: Some(ppm.get().max(80)),
+            min_chars: Some(min_chars.get().clamp(200, 4000)),
+            count: Some(3),
+        };
+        spawn_local(async move {
+            match api::generate_scripts(&req).await {
+                Ok(res) => {
+                    set_ai_calls_today.set(res.ai_calls_today);
+                    set_ai_variations.set(res.variations);
+                    set_ai_source.set(Some((res.source.clone(), res.message.clone())));
+                    notify.run(res.message);
+                    api::start_countdown(set_ai_cooldown, 15);
+                }
+                Err(e) => {
+                    notify.run(format!("Error generando variaciones: {}", e.message));
+                    let wait = e.retry_after.unwrap_or(15);
+                    api::start_countdown(set_ai_cooldown, wait);
+                    if let Ok(usage) = api::fetch_ai_usage().await {
+                        set_ai_calls_today.set(usage.count);
+                    }
+                }
+            }
+            set_ai_generating.set(false);
         });
     };
 
@@ -311,6 +383,126 @@ pub fn ScriptsView(notify: Callback<String>) -> impl IntoView {
                             mark_dirty();
                         }
                     ></textarea>
+                </div>
+
+                <div class="ai-script-panel">
+                    <div class="ai-script-head">
+                        <div>
+                            <h3 class="card-title">"Variaciones de guion con IA"</h3>
+                            <p class="muted">"Toma el guion actual y propone 3 opciones para 1 minuto respetando el ritmo en PPM."</p>
+                        </div>
+                        <span class="badge">{move || format!("Llamadas IA hoy: {}", ai_calls_today.get())}</span>
+                    </div>
+
+                    <form class="ai-script-controls" on:submit=generate_ai>
+                        <div class="field" style="width:180px">
+                            <label>"Mínimo de caracteres (1 min)"</label>
+                            <input
+                                class="input"
+                                type="number"
+                                min="200"
+                                max="4000"
+                                step="50"
+                                prop:value=move || min_chars.get().to_string()
+                                on:input=move |ev| {
+                                    if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                        set_min_chars.set(v.clamp(200, 4000));
+                                    }
+                                }
+                            />
+                        </div>
+                        <div class="field" style="flex:1;min-width:220px">
+                            <label>"Objetivo"</label>
+                            <div class="metric-pill">
+                                {move || format!("~{} palabras habladas ({} PPM) · mínimo {} caracteres", ppm.get().max(80), ppm.get().max(80), min_chars.get())}
+                            </div>
+                        </div>
+                        <button
+                            type="submit"
+                            class="btn btn-primary"
+                            disabled=move || ai_generating.get() || (ai_cooldown.get() > 0)
+                        >
+                            <IconSparkle />
+                            {move || {
+                                if ai_generating.get() {
+                                    " Generando...".to_string()
+                                } else if ai_cooldown.get() > 0 {
+                                    format!(" Espera {}s...", ai_cooldown.get())
+                                } else {
+                                    " Generar 3 variaciones".to_string()
+                                }
+                            }}
+                        </button>
+                    </form>
+
+                    {move || ai_source.get().map(|(source, msg)| {
+                        let is_ai = source == "ai";
+                        let badge_class = if is_ai { "badge badge-accent" } else { "badge" };
+                        let badge_label = if is_ai { "Origen: IA" } else { "Origen: Respaldo local" };
+                        view! {
+                            <div class="origin-notice">
+                                <span class=badge_class>{badge_label}</span>
+                                <span class="muted">{msg}</span>
+                            </div>
+                        }
+                    })}
+
+                    {move || ai_variations.get().into_iter().map(|variation| {
+                        let use_variation = variation.clone();
+                        let words = spoken_words_text(&variation.hook, &variation.development);
+                        let chars = spoken_chars_text(&variation.hook, &variation.development);
+                        let min_chars_now = min_chars.get() as usize;
+                        let target_words = ppm.get().max(80) as usize;
+                        let meets_chars = chars >= min_chars_now;
+                        let meets_words = words >= target_words.saturating_sub(5) && words <= target_words + 5;
+                        let words_label = if meets_words {
+                            format!("{} palabras (ritmo OK)", words)
+                        } else {
+                            format!("{} palabras (objetivo ~{})", words, target_words)
+                        };
+                        let chars_label = if meets_chars {
+                            format!("Cumple mínimo: {} car.", chars)
+                        } else {
+                            format!("Faltan {} car.", min_chars_now.saturating_sub(chars))
+                        };
+                        let badge_class = if meets_chars && meets_words { "badge badge-ok" } else { "badge" };
+                        view! {
+                            <div class="ai-script-card">
+                                <div class="row-between">
+                                    <span class="badge badge-accent">{variation.label.clone()}</span>
+                                    <span class=badge_class>{format!("{} · {}", words_label, chars_label)}</span>
+                                </div>
+                                <div class="field">
+                                    <label>"Hook"</label>
+                                    <div class="ai-script-block">{variation.hook.clone()}</div>
+                                </div>
+                                <div class="field">
+                                    <label>"Desarrollo"</label>
+                                    <div class="ai-script-block">{variation.development.clone()}</div>
+                                </div>
+                                <div class="field">
+                                    <label>"Cortes / B-roll"</label>
+                                    <div class="ai-script-block">{variation.cuts_broll.clone()}</div>
+                                </div>
+                                <div class="row-between">
+                                    <span class="muted">{format!("{} palabras · {} caracteres (Hook + Desarrollo)", words, chars)}</span>
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm btn-primary"
+                                        on:click=move |_| {
+                                            set_hook.set(use_variation.hook.clone());
+                                            set_development.set(use_variation.development.clone());
+                                            set_cuts.set(use_variation.cuts_broll.clone());
+                                            mark_dirty();
+                                            notify.run("Variación cargada en el guion. Recuerda guardar.".to_string());
+                                        }
+                                    >
+                                        "Usar en este guion"
+                                    </button>
+                                </div>
+                            </div>
+                        }
+                    }).collect_view()}
                 </div>
             </div>
         </div>

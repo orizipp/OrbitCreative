@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::Deserialize;
-use shared::{ChannelVideo, ConnectionCheck, TitleAngle};
+use shared::{ChannelVideo, ConnectionCheck, ScriptVariation, SupportChatMessage, TitleAngle};
 
 const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 
@@ -35,6 +35,23 @@ struct GeneratedIdeaItem {
 #[derive(Debug, Deserialize)]
 struct GeneratedIdeasJson {
     ideas: Vec<GeneratedIdeaItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeneratedScriptItem {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    hook: String,
+    #[serde(default)]
+    development: String,
+    #[serde(default)]
+    cuts_broll: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeneratedScriptsJson {
+    variations: Vec<GeneratedScriptItem>,
 }
 
 pub struct YoutubeChannelStats {
@@ -81,9 +98,8 @@ async fn call_ai_json(
     }
 
     let model = gemini_model();
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    );
+    let url =
+        format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
 
     let client = http_client()?;
     let body = serde_json::json!({
@@ -209,13 +225,181 @@ pub async fn generate_ideas_with_ai(
                 .tags
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| vec!["ia".to_string(), niche.to_lowercase()]);
-            (i.title.trim().to_string(), i.description.trim().to_string(), cat, tags)
+            (
+                i.title.trim().to_string(),
+                i.description.trim().to_string(),
+                cat,
+                tags,
+            )
         })
         .collect();
 
     if items.is_empty() {
         return Err("Gemini no devolvió ninguna idea utilizable.".to_string());
     }
+    Ok((items, provider))
+}
+
+fn script_spoken_chars(hook: &str, development: &str) -> usize {
+    let h = hook.trim();
+    let d = development.trim();
+    match (h.is_empty(), d.is_empty()) {
+        (true, true) => 0,
+        (true, false) => d.chars().count(),
+        (false, true) => h.chars().count(),
+        (false, false) => h.chars().count() + 1 + d.chars().count(),
+    }
+}
+
+pub async fn generate_scripts_with_ai(
+    api_key: &str,
+    title: &str,
+    hook: &str,
+    development: &str,
+    cuts_broll: &str,
+    target_ppm: u32,
+    min_chars: u32,
+    count: usize,
+) -> Result<(Vec<ScriptVariation>, String), String> {
+    let system_prompt =
+        "Eres guionista de videos de YouTube. Respondes solo JSON válido en español.";
+    let clip = |s: &str, max: usize| -> String {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            "(vacío)".to_string()
+        } else if trimmed.chars().count() <= max {
+            trimmed.to_string()
+        } else {
+            trimmed.chars().take(max).collect()
+        }
+    };
+    let base_title = clip(title, 200);
+    let base_hook = clip(hook, 4000);
+    let base_development = clip(development, 6000);
+    let base_cuts = clip(cuts_broll, 3000);
+    let target = target_ppm.max(40);
+    let word_min = target.saturating_sub(5).max(1);
+    let word_max = target.saturating_add(5);
+    let count = count.max(1);
+    let min_chars = min_chars.max(200);
+    let max_chars = min_chars.saturating_add(250);
+
+    let user_prompt = format!(
+        "Genera exactamente {count} variaciones de guion de YouTube en español para un video de 1 minuto, tomando como base el siguiente guion actual.\n\
+         Guion actual:\n\
+         Título: {base_title}\n\
+         Hook: {base_hook}\n\
+         Desarrollo: {base_development}\n\
+         Cortes / B-roll: {base_cuts}\n\
+         Restricciones:\n\
+         - Ritmo objetivo: {target} PPM (palabras por minuto). Para 1 minuto, Hook + Desarrollo deben tener entre {word_min} y {word_max} palabras habladas.\n\
+         - Extensión OBLIGATORIA: Hook + Desarrollo deben tener al menos {min_chars} caracteres contando espacios (ideal entre {min_chars} y {max_chars}).\n\
+         - Cada variación debe proponer un enfoque distinto y concreto, manteniendo el tema del guion actual.\n\
+         - Incluye Cortes / B-roll con marcas de tiempo como [00:00], [00:12], [00:30].\n\
+         Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown, sin explicación) con esta estructura exacta:\n\
+         {{\"variations\":[{{\"label\":\"...\",\"hook\":\"...\",\"development\":\"...\",\"cuts_broll\":\"...\"}}]}}\n\
+         Reglas:\n\
+         - REGLA OBLIGATORIA: cada variación DEBE superar {min_chars} caracteres en Hook + Desarrollo. Si te quedas corto, amplía el Desarrollo con más pasos, ejemplos concretos, datos y un cierre claro. NO devuelvas Hook + Desarrollo por debajo de {min_chars} caracteres.\n\
+         - No agregues campos extra ni texto fuera del JSON.\n\
+         - Escribe todo en español y sin relleno."
+    );
+
+    let mut best_items: Option<(Vec<ScriptVariation>, usize)> = None;
+    let mut provider = String::new();
+    let mut last_min = 0usize;
+
+    for attempt in 0..2 {
+        let attempt_prompt = if attempt == 0 {
+            user_prompt.clone()
+        } else {
+            format!(
+                "{user_prompt}\n\nCORRECCIÓN OBLIGATORIA (intento {}/2): La respuesta anterior quedó por debajo del mínimo (la variación más corta tuvo {last_min} caracteres). Regenera las {count} variaciones completas y asegúrate de que cada Hook + Desarrollo tenga al menos {} caracteres contando espacios. Amplía el Desarrollo con más detalles concretos, ejemplos y cierre. Mantén exactamente el JSON solicitado.",
+                attempt + 1,
+                min_chars.saturating_add(100)
+            )
+        };
+
+        let call_result = call_ai_json(api_key, system_prompt, &attempt_prompt).await;
+        let (raw_text, prov) = match call_result {
+            Ok(value) => value,
+            Err(err) => {
+                if attempt == 0 {
+                    return Err(err);
+                }
+                break;
+            }
+        };
+        provider = prov;
+
+        let slice = match extract_json_object(&raw_text) {
+            Some(slice) => slice,
+            None => {
+                if attempt == 0 {
+                    return Err(
+                        "La respuesta de Gemini no contiene un objeto JSON válido.".to_string()
+                    );
+                }
+                break;
+            }
+        };
+        let parsed: GeneratedScriptsJson = match serde_json::from_str(slice) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                if attempt == 0 {
+                    return Err(format!(
+                        "No se pudo parsear el JSON de guiones devuelto por Gemini: {e}"
+                    ));
+                }
+                break;
+            }
+        };
+
+        let items: Vec<ScriptVariation> = parsed
+            .variations
+            .into_iter()
+            .take(count)
+            .filter(|i| !i.hook.trim().is_empty() || !i.development.trim().is_empty())
+            .enumerate()
+            .map(|(idx, i)| ScriptVariation {
+                label: i
+                    .label
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Opción {}", idx + 1)),
+                hook: i.hook.trim().to_string(),
+                development: i.development.trim().to_string(),
+                cuts_broll: i.cuts_broll.trim().to_string(),
+            })
+            .collect();
+
+        if items.is_empty() {
+            if attempt == 0 {
+                return Err("Gemini no devolvió ninguna variación utilizable.".to_string());
+            }
+            break;
+        }
+
+        let min_achieved = items
+            .iter()
+            .map(|v| script_spoken_chars(&v.hook, &v.development))
+            .min()
+            .unwrap_or(0);
+        last_min = min_achieved;
+        let is_better = best_items
+            .as_ref()
+            .map(|(_, prev)| min_achieved > *prev)
+            .unwrap_or(true);
+        if is_better {
+            best_items = Some((items, min_achieved));
+        }
+
+        if min_achieved >= min_chars as usize {
+            break;
+        }
+    }
+
+    let (items, _) =
+        best_items.ok_or_else(|| "Gemini no devolvió ninguna variación utilizable.".to_string())?;
     Ok((items, provider))
 }
 
@@ -253,10 +437,22 @@ pub fn generate_titles_fallback(topic: &str, seed_hint: usize) -> Vec<(TitleAngl
     ];
 
     vec![
-        (TitleAngle::Curiosidad, curiosidad_opts[idx % curiosidad_opts.len()].clone()),
-        (TitleAngle::Directo, directo_opts[(idx + 1) % directo_opts.len()].clone()),
-        (TitleAngle::Contraste, contraste_opts[(idx + 2) % contraste_opts.len()].clone()),
-        (TitleAngle::Tutorial, tutorial_opts[(idx + 3) % tutorial_opts.len()].clone()),
+        (
+            TitleAngle::Curiosidad,
+            curiosidad_opts[idx % curiosidad_opts.len()].clone(),
+        ),
+        (
+            TitleAngle::Directo,
+            directo_opts[(idx + 1) % directo_opts.len()].clone(),
+        ),
+        (
+            TitleAngle::Contraste,
+            contraste_opts[(idx + 2) % contraste_opts.len()].clone(),
+        ),
+        (
+            TitleAngle::Tutorial,
+            tutorial_opts[(idx + 3) % tutorial_opts.len()].clone(),
+        ),
     ]
 }
 
@@ -265,7 +461,9 @@ pub fn generate_ideas_fallback(niche: &str, count: usize) -> Vec<(String, String
     let templates = [
         (
             format!("3 errores invisibles en {niche} que frenan tu crecimiento"),
-            format!("Análisis directo de los fallos más comunes en {niche} y cómo corregirlos hoy."),
+            format!(
+                "Análisis directo de los fallos más comunes en {niche} y cómo corregirlos hoy."
+            ),
         ),
         (
             format!("Mi flujo real de {niche} en menos de 45 minutos"),
@@ -285,6 +483,246 @@ pub fn generate_ideas_fallback(niche: &str, count: usize) -> Vec<(String, String
         ),
     ];
     templates.into_iter().take(count).collect()
+}
+
+/// Variantes locales de respaldo para Guiones cuando no hay clave de IA configurada.
+pub fn generate_scripts_fallback(
+    title: &str,
+    hook: &str,
+    development: &str,
+    cuts_broll: &str,
+    target_ppm: u32,
+    min_chars: u32,
+    count: usize,
+) -> Vec<ScriptVariation> {
+    let topic = if title.trim().is_empty() {
+        "tu idea"
+    } else {
+        title.trim()
+    };
+    let base_hook = if hook.trim().is_empty() {
+        format!("¿Y si {topic} se pudiera resolver en 60 segundos?")
+    } else {
+        hook.trim().to_string()
+    };
+    let base_development = if development.trim().is_empty() {
+        format!("Explica el punto clave de {topic} con un ejemplo práctico y un cierre claro para el espectador.")
+    } else {
+        development.trim().to_string()
+    };
+    let base_cuts = if cuts_broll.trim().is_empty() {
+        "[00:00] Plano inicial\n[00:15] Apoyo visual del punto clave\n[00:45] Cierre en pantalla"
+            .to_string()
+    } else {
+        cuts_broll.trim().to_string()
+    };
+    let _ = (target_ppm, min_chars);
+
+    let mut items = vec![
+        ScriptVariation {
+            label: "Opción 1 · Directa".to_string(),
+            hook: base_hook.clone(),
+            development: base_development.clone(),
+            cuts_broll: base_cuts.clone(),
+        },
+        ScriptVariation {
+            label: "Opción 2 · Problema y solución".to_string(),
+            hook: format!("Si {topic} no te está funcionando, el problema no es el esfuerzo: es el orden de los pasos."),
+            development: base_development.clone(),
+            cuts_broll: base_cuts.clone(),
+        },
+        ScriptVariation {
+            label: "Opción 3 · Demostración rápida".to_string(),
+            hook: format!("Mira cómo cambia {topic} en menos de un minuto con este ajuste concreto."),
+            development: base_development,
+            cuts_broll: base_cuts,
+        },
+    ];
+    items.truncate(count.clamp(1, 3));
+    items
+}
+
+async fn call_ai_text(
+    api_key: &str,
+    system_prompt: &str,
+    contents: serde_json::Value,
+) -> Result<(String, String), String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("No hay API Key de Gemini configurada.".to_string());
+    }
+    let model = gemini_model();
+    let url =
+        format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
+    let client = http_client()?;
+    let body = serde_json::json!({
+        "system_instruction": {
+            "parts": [{ "text": system_prompt }]
+        },
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.5,
+            "maxOutputTokens": 4096
+        }
+    });
+
+    let resp = client
+        .post(&url)
+        .header("x-goog-api-key", key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Error de red conectando con Gemini: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        let snippet: String = err_text.chars().take(240).collect();
+        return Err(format!("Gemini respondió HTTP {status}: {snippet}"));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Error leyendo JSON de Gemini: {e}"))?;
+    let parts = json
+        .pointer("/candidates/0/content/parts")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Gemini no devolvió texto en la respuesta.".to_string())?;
+    let mut text = String::new();
+    for part in parts {
+        if part
+            .get("thought")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(chunk) = part.get("text").and_then(|v| v.as_str()) {
+            text.push_str(chunk);
+        }
+    }
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Gemini no devolvió texto en la respuesta.".to_string());
+    }
+    let finish_reason = json
+        .pointer("/candidates/0/finishReason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if finish_reason == "MAX_TOKENS" {
+        tracing::warn!("Gemini agotó maxOutputTokens al responder el chat");
+    }
+    Ok((trimmed, format!("Gemini ({model})")))
+}
+
+pub async fn support_chat_with_ai(
+    api_key: &str,
+    messages: &[SupportChatMessage],
+) -> Result<(String, String), String> {
+    let system_prompt = "Eres el asistente de ayuda de Orbit Creative, una app local-first de escritorio en español para planificar videos de YouTube. Explica cómo usar la app y cómo configurar las API de YouTube Data API v3 y Gemini. Responde en español, breve, claro y directo. No inventes funciones; si no sabes algo, dilo. No tienes acceso a la base de datos ni puedes modificarla. No incluyas bloques de código largos.";
+
+    let valid: Vec<&SupportChatMessage> = messages
+        .iter()
+        .filter(|m| !m.content.trim().is_empty() && (m.role == "user" || m.role == "assistant"))
+        .collect();
+    let start = valid.len().saturating_sub(12);
+    let contents: Vec<serde_json::Value> = valid[start..]
+        .iter()
+        .map(|m| {
+            let role = if m.role == "assistant" {
+                "model"
+            } else {
+                "user"
+            };
+            let text: String = m.content.trim().chars().take(2500).collect();
+            serde_json::json!({
+                "role": role,
+                "parts": [{ "text": text }]
+            })
+        })
+        .collect();
+
+    if contents.is_empty() {
+        return Err("No hay mensajes para responder.".to_string());
+    }
+    let (reply, provider) =
+        call_ai_text(api_key, system_prompt, serde_json::Value::Array(contents)).await?;
+    if reply.trim().is_empty() {
+        return Err("Gemini no devolvió texto en la respuesta.".to_string());
+    }
+    Ok((reply, provider))
+}
+
+/// Respuestas locales de respaldo para el chat de Ayuda cuando no hay IA disponible.
+pub fn support_chat_fallback(question: &str) -> String {
+    let q = question.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| q.contains(w));
+
+    if has(&[
+        "configurar",
+        "configuración",
+        "clave",
+        "api key",
+        "ajustes",
+        "gemini",
+        "youtube api",
+        "token",
+    ]) {
+        "Para configurar las APIs abre «Configurar API» en la parte inferior del menú lateral. Ahí guardas tu @handle del canal, tu YouTube Data API v3 Key y tu clave de Gemini. Después pulsa «Probar conexión» para validar ambos servicios. Las claves se guardan localmente en SQLite, se muestran enmascaradas y nunca se envían a la interfaz en texto plano. Si no hay clave de Gemini, la app usa variantes locales de respaldo.".to_string()
+    } else if has(&["guion", "guiones", "hook", "ppm", "b-roll", "broll"]) {
+        "En «Guiones» organizas cada video en Título, Hook, Desarrollo y Cortes/B-roll. El ritmo se mide en PPM (palabras por minuto) y puedes guardar con el botón Guardar o con Ctrl+S. El apartado de IA genera variaciones para 1 minuto respetando tu PPM y el mínimo de caracteres; «Usar en este guion» carga la variación sin sustituir tu historial.".to_string()
+    } else if has(&["banco de ideas", "idea", "ideas"]) {
+        "En «Banco de ideas» puedes crear ideas con título, descripción, categoría y etiquetas, filtrarlas por Activas, En producción o Archivadas, generar ideas con IA y enviar una idea a Planificación. Las ideas se guardan en tu base local.".to_string()
+    } else if has(&["título", "titulos", "títulos", "ángulo", "angulo"]) {
+        "En «Generador de títulos» puedes crear títulos agrupados en cuatro ángulos: Curiosidad, Directo, Contraste y Tutorial. Puedes marcar favoritos, eliminar los que no uses y generar propuestas con Gemini según tu tema.".to_string()
+    } else if has(&[
+        "planificación",
+        "planificacion",
+        "kanban",
+        "etapa",
+        "etapas",
+    ]) {
+        "En «Planificación» ves tus videos como tablero por etapas: Idea, Guion, Grabación, Edición, Programado y Publicado. Puedes actualizar prioridad, fecha, duración objetivo y enlaces de YouTube o Drive.".to_string()
+    } else if has(&["publicación", "publicacion", "checklist", "checklists"]) {
+        "En «Publicaciones» llevas un checklist por video: título SEO, miniatura, descripción y etiquetas, tarjetas y pantalla final, y programación. Sirve para no olvidar pasos antes de publicar.".to_string()
+    } else if has(&[
+        "estadística",
+        "estadistica",
+        "estadísticas",
+        "kpi",
+        "sincronizar",
+        "canal",
+        "videos",
+    ]) {
+        "En «Estadísticas» sincronizas los datos públicos de tu canal con YouTube Data API v3 y ves suscriptores, vistas totales, cantidad de videos y videos recientes. El CTR y la retención media suelen aparecer como «—» porque la API pública no los entrega; puedes registrarlos manualmente en «Registro de stats».".to_string()
+    } else if has(&[
+        "registro",
+        "snapshot",
+        "snapshots",
+        "exportar",
+        "importar",
+        "csv",
+        "json",
+    ]) {
+        "En «Registro de stats» guardas snapshots manuales de 24h, 7d o 30d y puedes exportar CSV o JSON. La importación JSON restaura ideas y snapshots. Para una copia completa, guarda también tu archivo cortes.db o usa los respaldos de la app.".to_string()
+    } else if has(&[
+        "dato",
+        "datos",
+        "sqlite",
+        "guardado",
+        "respaldo",
+        "backup",
+        "cortes.db",
+    ]) {
+        "Orbit Creative funciona en local: tus datos viven en SQLite (data/cortes.db en desarrollo o ~/.local/share/orbit-creative/cortes.db en la app empaquetada). Tus claves se guardan en esa base local con permisos restringidos y se muestran enmascaradas. Puedes respaldar copiando cortes.db o exportando desde la app.".to_string()
+    } else if has(&["atajo", "guardar", "ctrl"]) {
+        "Puedes guardar el guion con el botón Guardar o con Ctrl+S. Si tienes cambios sin guardar o variaciones generadas, la app te avisa antes de cambiar de pestaña o cerrar la ventana.".to_string()
+    } else if has(&["cuota", "límite", "limite", "error", "cooldown", "espera"]) {
+        "Si Gemini o YouTube fallan por cuota, red o clave inválida, la app muestra un aviso y no se bloquea. En IA hay una espera breve entre llamadas para cuidar tu cuota; sin clave de Gemini se usan respuestas locales de respaldo.".to_string()
+    } else {
+        "Puedo ayudarte con cómo usar Orbit Creative y cómo configurar las APIs. Pregúntame por Banco de ideas, Planificación, Títulos, Guiones, Publicaciones, Estadísticas, Registro de stats, datos locales o por Configurar API.".to_string()
+    }
 }
 
 /// Consulta real a YouTube Data API v3 usando la cabecera `x-goog-api-key`.
@@ -315,7 +753,9 @@ pub async fn fetch_youtube_channel_stats(
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(240).collect();
-        return Err(format!("YouTube Data API respondió HTTP {status}: {snippet}"));
+        return Err(format!(
+            "YouTube Data API respondió HTTP {status}: {snippet}"
+        ));
     }
 
     let json: serde_json::Value = resp
@@ -415,7 +855,9 @@ pub async fn fetch_youtube_channel_videos(
         let status = ch_resp.status();
         let body = ch_resp.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(240).collect();
-        return Err(format!("YouTube channels respondió HTTP {status}: {snippet}"));
+        return Err(format!(
+            "YouTube channels respondió HTTP {status}: {snippet}"
+        ));
     }
 
     let ch_json: serde_json::Value = ch_resp
@@ -425,9 +867,7 @@ pub async fn fetch_youtube_channel_videos(
     let uploads_id = ch_json
         .pointer("/items/0/contentDetails/relatedPlaylists/uploads")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            format!("No se encontró la playlist de uploads para @{clean_handle}.")
-        })?
+        .ok_or_else(|| format!("No se encontró la playlist de uploads para @{clean_handle}."))?
         .to_string();
 
     // Paso 2: listar hasta 50 items de la playlist de uploads
@@ -602,12 +1042,7 @@ pub async fn test_ai_connection(api_key: &str) -> ConnectionCheck {
     let model = gemini_model();
     let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}");
 
-    match client
-        .get(&url)
-        .header("x-goog-api-key", key)
-        .send()
-        .await
-    {
+    match client.get(&url).header("x-goog-api-key", key).send().await {
         Ok(resp) if resp.status().is_success() => ConnectionCheck {
             configured: true,
             ok: true,

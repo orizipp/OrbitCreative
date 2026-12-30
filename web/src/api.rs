@@ -86,10 +86,8 @@ pub fn start_countdown(set_secs: leptos::prelude::WriteSignal<u32>, seconds: u32
                     tick(set_secs, next);
                 }
             });
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                cb.unchecked_ref(),
-                1000,
-            );
+            let _ = window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 1000);
         }
     }
     tick(set_secs, seconds);
@@ -174,9 +172,7 @@ pub async fn update_idea(id: &str, req: &UpdateIdeaRequest) -> Result<Idea, Stri
 pub async fn delete_idea(id: &str) -> Result<(), String> {
     delete_req(&format!("/ideas/{id}")).await
 }
-pub async fn generate_ideas(
-    req: &GenerateIdeasRequest,
-) -> Result<GenerateIdeasResponse, ApiError> {
+pub async fn generate_ideas(req: &GenerateIdeasRequest) -> Result<GenerateIdeasResponse, ApiError> {
     post_json_api("/ideas/generate", req).await
 }
 
@@ -222,6 +218,11 @@ pub async fn update_script(id: &str, req: &UpdateScriptRequest) -> Result<Script
 }
 pub async fn delete_script(id: &str) -> Result<(), String> {
     delete_req(&format!("/scripts/{id}")).await
+}
+pub async fn generate_scripts(
+    req: &GenerateScriptsRequest,
+) -> Result<GenerateScriptsResponse, ApiError> {
+    post_json_api("/scripts/generate", req).await
 }
 
 // Checklists
@@ -284,6 +285,9 @@ pub async fn update_settings(req: &UpdateAppSettingsRequest) -> Result<AppSettin
 pub async fn test_settings(req: &TestSettingsRequest) -> Result<TestSettingsResponse, String> {
     post_json("/settings/test", req).await
 }
+pub async fn support_chat(req: &SupportChatRequest) -> Result<SupportChatResponse, ApiError> {
+    post_json_api("/help/chat", req).await
+}
 
 // Import
 pub async fn import_json_raw(value: &serde_json::Value) -> Result<ImportResponse, String> {
@@ -320,7 +324,9 @@ pub fn clear_draft(key: &str) {
 /// Descarga un archivo de texto (por ejemplo `.md`) desde el cliente Wasm sin JS externo.
 pub fn download_text_file(filename: &str, content: &str, mime: &str) {
     use wasm_bindgen::JsCast;
-    let array = wasm_bindgen::JsValue::from(web_sys::js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(content)));
+    let array = wasm_bindgen::JsValue::from(web_sys::js_sys::Array::of1(
+        &wasm_bindgen::JsValue::from_str(content),
+    ));
     let opts = web_sys::BlobPropertyBag::new();
     opts.set_type(mime);
     let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&array, &opts) else {

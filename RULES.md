@@ -1,0 +1,8 @@
+- Habla en español corto, directo y sin jerga ni bloques de código salvo que te los pida.
+- Antes de tocar archivos o compilar, revisa primero el error real y la caché.
+- Edita solo lo estrictamente necesario para lo que se pidió.
+- NO reconstruyas ni reempaquetes el AppImage salvo que te lo pida de forma explícita.
+- No toques la base de datos ni rutas de guardado.
+- Si algo falla tras dos intentos, detente y dime el fallo en una línea en vez de hacer bucles.
+- Revisa solo el archivo o error puntual que te muestre; no abras ni resumas carpetas enteras.
+- Si necesitas un comando de terminal, pide permiso y dime en una línea qué vas a correr.

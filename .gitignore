@@ -7,3 +7,25 @@ data/
 *.db
 *.db-shm
 *.db-wal
+
+# Flatpak / empaquetado
+build-dir/
+.flatpak-builder/
+repo/
+.flatpak/
+flatpak-builder-tools/
+flatpak-cargo-generator.py
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Temporales y editores
+tmp/
+temp/
+*.log
+*.tmp
+*.swp
+.DS_Store
+.idea/
+.vscode/

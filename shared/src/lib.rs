@@ -11,7 +11,15 @@ pub fn mask_secret(raw: &str) -> String {
         return "••••••••".to_string();
     }
     let prefix: String = chars.iter().take(4).collect();
-    let suffix: String = chars.iter().rev().take(4).copied().collect::<Vec<_>>().into_iter().rev().collect();
+    let suffix: String = chars
+        .iter()
+        .rev()
+        .take(4)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("{prefix}••••{suffix}")
 }
 
@@ -335,7 +343,11 @@ impl ScriptDoc {
     }
 
     pub fn estimated_minutes(&self) -> f32 {
-        let ppm = if self.target_ppm == 0 { 150 } else { self.target_ppm };
+        let ppm = if self.target_ppm == 0 {
+            150
+        } else {
+            self.target_ppm
+        };
         self.spoken_word_count() as f32 / ppm as f32
     }
 
@@ -378,6 +390,45 @@ pub struct UpdateScriptRequest {
     pub development: Option<String>,
     pub cuts_broll: Option<String>,
     pub target_ppm: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GenerateScriptsRequest {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub hook: String,
+    #[serde(default)]
+    pub development: String,
+    #[serde(default)]
+    pub cuts_broll: String,
+    #[serde(default)]
+    pub target_ppm: Option<u32>,
+    #[serde(default)]
+    pub min_chars: Option<u32>,
+    #[serde(default)]
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ScriptVariation {
+    pub label: String,
+    pub hook: String,
+    pub development: String,
+    pub cuts_broll: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerateScriptsResponse {
+    pub variations: Vec<ScriptVariation>,
+    pub source: String,
+    pub message: String,
+    #[serde(default)]
+    pub ai_calls_today: u64,
+    #[serde(default)]
+    pub target_words: u32,
+    #[serde(default)]
+    pub min_chars: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -530,9 +581,37 @@ pub struct SyncVideosResponse {
     pub message: String,
 }
 
+pub const DEFAULT_THEME: &str = "orbit-dark-purple";
+pub const ORBIT_THEMES: [&str; 11] = [
+    "orbit-dark-purple",
+    "orbit-dark-white",
+    "orbit-dark-red",
+    "orbit-dark-blue",
+    "orbit-dark-yellow",
+    "orbit-dark-green",
+    "orbit-white-black",
+    "orbit-white-purple",
+    "orbit-white-yellow",
+    "orbit-white-blue",
+    "orbit-white-green",
+];
+
+pub fn default_theme() -> String {
+    DEFAULT_THEME.to_string()
+}
+
+pub fn normalize_theme(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if ORBIT_THEMES.contains(&trimmed) {
+        trimmed.to_string()
+    } else {
+        DEFAULT_THEME.to_string()
+    }
+}
+
 /// Representación segura de ajustes de API devuelta por GET /api/settings.
 /// Las claves nunca se envían en texto plano; siempre van enmascaradas.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub channel_handle: String,
     pub youtube_api_key_masked: String,
@@ -540,6 +619,22 @@ pub struct AppSettings {
     pub ai_api_key_masked: String,
     pub has_ai_api_key: bool,
     pub updated_at: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            channel_handle: String::new(),
+            youtube_api_key_masked: String::new(),
+            has_youtube_api_key: false,
+            ai_api_key_masked: String::new(),
+            has_ai_api_key: false,
+            updated_at: String::new(),
+            theme: default_theme(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -551,6 +646,8 @@ pub struct UpdateAppSettingsRequest {
     pub clear_youtube_api_key: bool,
     #[serde(default)]
     pub clear_ai_api_key: bool,
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,4 +695,23 @@ pub struct ExportBundle {
     pub snapshots: Vec<StatSnapshot>,
     pub kpis: Option<ChannelKpis>,
     pub settings: AppSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SupportChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SupportChatRequest {
+    #[serde(default)]
+    pub messages: Vec<SupportChatMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupportChatResponse {
+    pub reply: String,
+    pub source: String,
+    pub message: String,
 }

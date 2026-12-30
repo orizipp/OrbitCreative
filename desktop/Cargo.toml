@@ -1,0 +1,9 @@
+[package]
+name = "desktop"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tao = "0.33"
+wry = "0.51"
+png = "0.17"

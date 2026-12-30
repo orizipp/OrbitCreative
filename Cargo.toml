@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["shared", "server", "web"]
+members = ["shared", "server", "web", "desktop"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

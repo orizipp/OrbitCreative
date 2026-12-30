@@ -27,7 +27,11 @@ pub fn canonical_db_path() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             let trimmed = xdg.trim();
             if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed).join("orbit-creative").join("cortes.db"));
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join("orbit-creative")
+                        .join("cortes.db"),
+                );
             }
         }
         if let Ok(home) = std::env::var("HOME") {
@@ -69,6 +73,19 @@ pub fn init_db(db_path: &str) -> SqlResult<Connection> {
         }
     }
     let conn = Connection::open(db_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [
+            db_path.to_string(),
+            format!("{db_path}-wal"),
+            format!("{db_path}-shm"),
+        ] {
+            if Path::new(&path).exists() {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
     conn.execute_batch(
         "
         PRAGMA foreign_keys = ON;
@@ -167,7 +184,8 @@ pub fn init_db(db_path: &str) -> SqlResult<Connection> {
             channel_handle TEXT NOT NULL DEFAULT '@orbitcr',
             youtube_api_key TEXT NOT NULL DEFAULT '',
             ai_api_key TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            theme TEXT NOT NULL DEFAULT 'orbit-dark-purple'
         );
 
         CREATE TABLE IF NOT EXISTS ai_daily_usage (
@@ -200,15 +218,54 @@ pub fn init_db(db_path: &str) -> SqlResult<Connection> {
         ",
     )?;
 
+    ensure_settings_theme_column(&conn)?;
     seed_if_empty(&conn)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [
+            db_path.to_string(),
+            format!("{db_path}-wal"),
+            format!("{db_path}-shm"),
+        ] {
+            if Path::new(&path).exists() {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
     Ok(conn)
+}
+
+fn ensure_settings_theme_column(conn: &Connection) -> SqlResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(settings)")?;
+    let mut has_theme = false;
+    {
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "theme" {
+                has_theme = true;
+                break;
+            }
+        }
+    }
+    drop(stmt);
+    if !has_theme {
+        conn.execute(
+            &format!(
+                "ALTER TABLE settings ADD COLUMN theme TEXT NOT NULL DEFAULT '{}'",
+                DEFAULT_THEME
+            ),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn seed_if_empty(conn: &Connection) -> SqlResult<()> {
     let now = now_iso();
 
-    let settings_count: i64 =
-        conn.query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))?;
+    let settings_count: i64 = conn.query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))?;
     if settings_count == 0 {
         conn.execute(
             "INSERT INTO settings (id, channel_handle, youtube_api_key, ai_api_key, updated_at) VALUES (1, ?1, '', '', ?2)",
@@ -216,8 +273,7 @@ fn seed_if_empty(conn: &Connection) -> SqlResult<()> {
         )?;
     }
 
-    let kpi_count: i64 =
-        conn.query_row("SELECT COUNT(*) FROM channel_kpis", [], |r| r.get(0))?;
+    let kpi_count: i64 = conn.query_row("SELECT COUNT(*) FROM channel_kpis", [], |r| r.get(0))?;
     if kpi_count == 0 {
         conn.execute(
             "INSERT INTO channel_kpis (id, channel_handle, subscribers, total_views, video_count, avg_ctr, avg_retention_pct, last_synced_at, source)
@@ -285,12 +341,60 @@ fn seed_if_empty(conn: &Connection) -> SqlResult<()> {
         let v6 = Uuid::new_v4().to_string();
 
         let seed_videos = vec![
-            (&v1, "Atajos de edición que te ahorran 2 horas", "idea", "Alta", Some("2027-01-05"), 540, "Incluir contador en pantalla."),
-            (&v2, "Guía rápida de hooks de 5 segundos", "guion", "Alta", Some("2027-01-02"), 480, "Cerrar bloque Desarrollo con 3 ejemplos."),
-            (&v3, "Mi setup de audio por menos de $100", "grabacion", "Media", Some("2026-12-29"), 600, "Grabar prueba A/B sin filtro."),
-            (&v4, "Cortes invisibles en DaVinci Resolve", "edicion", "Alta", Some("2026-12-26"), 660, "Añadir B-roll del timeline."),
-            (&v5, "Checklist antes de publicar en YouTube", "programado", "Media", Some("2026-12-24"), 420, "Listo para estreno 18:00."),
-            (&v6, "Por qué cambié mi iluminación principal", "publicado", "Baja", Some("2026-12-18"), 510, "Monitorear snapshot 7d."),
+            (
+                &v1,
+                "Atajos de edición que te ahorran 2 horas",
+                "idea",
+                "Alta",
+                Some("2027-01-05"),
+                540,
+                "Incluir contador en pantalla.",
+            ),
+            (
+                &v2,
+                "Guía rápida de hooks de 5 segundos",
+                "guion",
+                "Alta",
+                Some("2027-01-02"),
+                480,
+                "Cerrar bloque Desarrollo con 3 ejemplos.",
+            ),
+            (
+                &v3,
+                "Mi setup de audio por menos de $100",
+                "grabacion",
+                "Media",
+                Some("2026-12-29"),
+                600,
+                "Grabar prueba A/B sin filtro.",
+            ),
+            (
+                &v4,
+                "Cortes invisibles en DaVinci Resolve",
+                "edicion",
+                "Alta",
+                Some("2026-12-26"),
+                660,
+                "Añadir B-roll del timeline.",
+            ),
+            (
+                &v5,
+                "Checklist antes de publicar en YouTube",
+                "programado",
+                "Media",
+                Some("2026-12-24"),
+                420,
+                "Listo para estreno 18:00.",
+            ),
+            (
+                &v6,
+                "Por qué cambié mi iluminación principal",
+                "publicado",
+                "Baja",
+                Some("2026-12-18"),
+                510,
+                "Monitorear snapshot 7d.",
+            ),
         ];
         for (id, title, stage, priority, due, dur, notes) in seed_videos {
             conn.execute(
@@ -329,10 +433,30 @@ fn seed_if_empty(conn: &Connection) -> SqlResult<()> {
     let title_count: i64 = conn.query_row("SELECT COUNT(*) FROM titles", [], |r| r.get(0))?;
     if title_count == 0 {
         let seed_titles = vec![
-            ("Edición rápida", "curiosidad", "El atajo oculto que duplicó mi velocidad de edición", 1),
-            ("Edición rápida", "directo", "Cómo edito un video de 10 minutos en 40 minutos", 0),
-            ("Edición rápida", "contraste", "Ratón vs Teclado: así edita un principiante vs un pro", 1),
-            ("Edición rápida", "tutorial", "Guía paso a paso para dominar el ritmo de corte", 0),
+            (
+                "Edición rápida",
+                "curiosidad",
+                "El atajo oculto que duplicó mi velocidad de edición",
+                1,
+            ),
+            (
+                "Edición rápida",
+                "directo",
+                "Cómo edito un video de 10 minutos en 40 minutos",
+                0,
+            ),
+            (
+                "Edición rápida",
+                "contraste",
+                "Ratón vs Teclado: así edita un principiante vs un pro",
+                1,
+            ),
+            (
+                "Edición rápida",
+                "tutorial",
+                "Guía paso a paso para dominar el ritmo de corte",
+                0,
+            ),
         ];
         for (topic, angle, text, fav) in seed_titles {
             conn.execute(
@@ -363,9 +487,36 @@ fn seed_if_empty(conn: &Connection) -> SqlResult<()> {
         conn.query_row("SELECT COUNT(*) FROM stat_snapshots", [], |r| r.get(0))?;
     if snap_count == 0 {
         let seed_snaps = vec![
-            ("Iluminación principal — 24h", "24h", 3420_i64, 290_i64, 41_i64, 7.2_f64, 285_i64, 68_i64),
-            ("Iluminación principal — 7d", "7d", 12850_i64, 980_i64, 112_i64, 6.9_f64, 272_i64, 240_i64),
-            ("Canal global — 30d", "30d", 68400_i64, 4120_i64, 389_i64, 6.8_f64, 298_i64, 1140_i64),
+            (
+                "Iluminación principal — 24h",
+                "24h",
+                3420_i64,
+                290_i64,
+                41_i64,
+                7.2_f64,
+                285_i64,
+                68_i64,
+            ),
+            (
+                "Iluminación principal — 7d",
+                "7d",
+                12850_i64,
+                980_i64,
+                112_i64,
+                6.9_f64,
+                272_i64,
+                240_i64,
+            ),
+            (
+                "Canal global — 30d",
+                "30d",
+                68400_i64,
+                4120_i64,
+                389_i64,
+                6.8_f64,
+                298_i64,
+                1140_i64,
+            ),
         ];
         for (label, win, views, likes, comments, ctr, dur, subs) in seed_snaps {
             conn.execute(
@@ -382,13 +533,14 @@ fn seed_if_empty(conn: &Connection) -> SqlResult<()> {
 // --- Settings ---
 pub fn get_settings_public(conn: &Connection) -> SqlResult<AppSettings> {
     conn.query_row(
-        "SELECT channel_handle, youtube_api_key, ai_api_key, updated_at FROM settings WHERE id = 1",
+        "SELECT channel_handle, youtube_api_key, ai_api_key, updated_at, theme FROM settings WHERE id = 1",
         [],
         |r| {
             let handle: String = r.get(0)?;
             let yt_key: String = r.get(1)?;
             let ai_key: String = r.get(2)?;
             let updated_at: String = r.get(3)?;
+            let theme: String = r.get(4)?;
             Ok(AppSettings {
                 channel_handle: handle,
                 youtube_api_key_masked: mask_secret(&yt_key),
@@ -396,6 +548,7 @@ pub fn get_settings_public(conn: &Connection) -> SqlResult<AppSettings> {
                 ai_api_key_masked: mask_secret(&ai_key),
                 has_ai_api_key: !ai_key.trim().is_empty(),
                 updated_at,
+                theme: normalize_theme(&theme),
             })
         },
     )
@@ -410,7 +563,9 @@ pub fn get_raw_youtube_key(conn: &Connection) -> SqlResult<(String, String)> {
 }
 
 pub fn get_raw_ai_key(conn: &Connection) -> SqlResult<String> {
-    conn.query_row("SELECT ai_api_key FROM settings WHERE id = 1", [], |r| r.get(0))
+    conn.query_row("SELECT ai_api_key FROM settings WHERE id = 1", [], |r| {
+        r.get(0)
+    })
 }
 
 pub fn get_raw_all_settings(conn: &Connection) -> SqlResult<(String, String, String)> {
@@ -422,11 +577,12 @@ pub fn get_raw_all_settings(conn: &Connection) -> SqlResult<(String, String, Str
 }
 
 pub fn update_settings(conn: &Connection, req: UpdateAppSettingsRequest) -> SqlResult<AppSettings> {
-    let (mut handle, mut yt_key, mut ai_key): (String, String, String) = conn.query_row(
-        "SELECT channel_handle, youtube_api_key, ai_api_key FROM settings WHERE id = 1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let (mut handle, mut yt_key, mut ai_key, mut theme): (String, String, String, String) = conn
+        .query_row(
+            "SELECT channel_handle, youtube_api_key, ai_api_key, theme FROM settings WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
 
     if let Some(h) = req.channel_handle {
         let trimmed = h.trim();
@@ -454,11 +610,17 @@ pub fn update_settings(conn: &Connection, req: UpdateAppSettingsRequest) -> SqlR
             ai_key = trimmed.to_string();
         }
     }
+    if let Some(t) = req.theme {
+        let trimmed = t.trim();
+        if ORBIT_THEMES.contains(&trimmed) {
+            theme = trimmed.to_string();
+        }
+    }
 
     let now = now_iso();
     conn.execute(
-        "UPDATE settings SET channel_handle = ?1, youtube_api_key = ?2, ai_api_key = ?3, updated_at = ?4 WHERE id = 1",
-        params![handle, yt_key, ai_key, now],
+        "UPDATE settings SET channel_handle = ?1, youtube_api_key = ?2, ai_api_key = ?3, updated_at = ?4, theme = ?5 WHERE id = 1",
+        params![handle, yt_key, ai_key, now, theme],
     )?;
     conn.execute(
         "UPDATE channel_kpis SET channel_handle = ?1 WHERE id = 1",
@@ -703,7 +865,14 @@ pub fn create_title(conn: &Connection, req: CreateTitleRequest) -> SqlResult<Tit
     conn.execute(
         "INSERT INTO titles (id, video_id, topic, angle, text, is_favorite, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-        params![id, req.video_id, req.topic.trim(), req.angle.as_str(), req.text.trim(), now],
+        params![
+            id,
+            req.video_id,
+            req.topic.trim(),
+            req.angle.as_str(),
+            req.text.trim(),
+            now
+        ],
     )?;
     Ok(TitleCandidate {
         id,
@@ -1037,7 +1206,13 @@ pub fn update_kpis_from_youtube(
              last_synced_at = ?5,
              source = 'youtube_api_v3'
          WHERE id = 1",
-        params![handle, subscribers as i64, total_views as i64, video_count as i64, now],
+        params![
+            handle,
+            subscribers as i64,
+            total_views as i64,
+            video_count as i64,
+            now
+        ],
     )?;
     get_kpis(conn)
 }

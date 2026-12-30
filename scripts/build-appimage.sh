@@ -22,11 +22,16 @@ echo "==> [3/5] Preparando estructura ${APPDIR}..."
 rm -rf "${APPDIR}"
 mkdir -p \
   "${APPDIR}/usr/bin" \
+  "${APPDIR}/usr/share/applications" \
   "${APPDIR}/usr/share/orbit-creative/dist" \
-  "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
+  "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
+  "${APPDIR}/usr/share/metainfo"
 
 cp "${ROOT_DIR}/target/release/server" "${APPDIR}/usr/bin/orbit-creative-server"
 chmod +x "${APPDIR}/usr/bin/orbit-creative-server"
+
+cp "${ROOT_DIR}/target/release/desktop" "${APPDIR}/usr/bin/orbit-creative-desktop"
+chmod +x "${APPDIR}/usr/bin/orbit-creative-desktop"
 
 cp -a "${ROOT_DIR}/dist/." "${APPDIR}/usr/share/orbit-creative/dist/"
 
@@ -45,8 +50,32 @@ Name=Orbit Creative
 Comment=Estudio local de planificación, guiones y métricas para creadores
 Exec=AppRun
 Icon=orbit-creative
-Categories=AudioVideo;Utility;
+Categories=AudioVideo;
 Terminal=false
+EOF
+cp "${APPDIR}/OrbitCreative.desktop" "${APPDIR}/usr/share/applications/OrbitCreative.desktop"
+
+cat > "${APPDIR}/usr/share/metainfo/com.orbitcreative.app.metainfo.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.orbitcreative.app</id>
+  <name>Orbit Creative</name>
+  <summary>Estudio local de planificación, guiones y métricas para creadores</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="com.orbitcreative">
+    <name>Orbit Creative</name>
+  </developer>
+  <url type="homepage">https://github.com/orbit-creative</url>
+  <description>
+    <p>Orbit Creative es una aplicación local-first hecha en Rust para gestionar ideas, planificación de videos, títulos, guiones, checklists y métricas de YouTube.</p>
+  </description>
+  <launchable type="desktop-id">OrbitCreative.desktop</launchable>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-27" />
+  </releases>
+</component>
 EOF
 
 cat > "${APPDIR}/AppRun" <<'EOF'
@@ -54,40 +83,15 @@ cat > "${APPDIR}/AppRun" <<'EOF'
 set -euo pipefail
 
 HERE="$(dirname "$(readlink -f "$0")")"
-URL="http://127.0.0.1:3000"
 
 export ORBIT_DIST_DIR="${HERE}/usr/share/orbit-creative/dist"
 export ORBIT_DB_PATH="${ORBIT_DB_PATH:-${XDG_DATA_HOME:-${HOME}/.local/share}/orbit-creative/cortes.db}"
 
-"${HERE}/usr/bin/orbit-creative-server" &
-SERVER_PID=$!
-
-cleanup() {
-  if kill -0 "${SERVER_PID}" 2>/dev/null; then
-    kill "${SERVER_PID}" 2>/dev/null || true
-    wait "${SERVER_PID}" 2>/dev/null || true
-  fi
-}
-trap cleanup EXIT INT TERM
-
-for _ in $(seq 1 50); do
-  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-    echo "Orbit Creative server terminó inesperadamente." >&2
-    exit 1
-  fi
-  if curl -sf "${URL}/api/health" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.1
-done
-
-if command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "${URL}" >/dev/null 2>&1 || true
-else
-  echo "Abre manualmente en tu navegador: ${URL}"
+if [[ "${XDG_SESSION_TYPE:-}" == "wayland" && -z "${WEBKIT_DISABLE_DMABUF_RENDERER:-}" ]]; then
+  export WEBKIT_DISABLE_DMABUF_RENDERER=1
 fi
 
-wait "${SERVER_PID}"
+exec "${HERE}/usr/bin/orbit-creative-desktop" "$@"
 EOF
 chmod +x "${APPDIR}/AppRun"
 

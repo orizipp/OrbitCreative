@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.orizipp.OrbitCreative</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Orbit Creative</name>
+  <summary>Local video planning and scripting studio</summary>
+  <summary xml:lang="es">Estudio local de planificación y guiones de vídeo</summary>
+  <developer id="io.github.orizipp">
+    <name>orizipp</name>
+  </developer>
+  <description>
+    <p>Orbit Creative is a local-first application written in Rust to manage ideas, video planning, titles, scripts, checklists and YouTube metrics.</p>
+    <p>It organizes ideas, videos and scripts in a local SQLite database, generates ideas and titles with Gemini, syncs metrics from the YouTube Data API v3 and exports scripts and backups in Markdown, CSV or JSON.</p>
+    <p xml:lang="es">Orbit Creative es una aplicación local-first escrita en Rust para gestionar ideas, planificación de vídeos, títulos, guiones, checklists y métricas de YouTube.</p>
+    <p xml:lang="es">Organiza ideas, vídeos y guiones en una base de datos SQLite local, genera ideas y títulos con Gemini, sincroniza métricas con YouTube Data API v3 y exporta guiones y copias de seguridad en Markdown, CSV o JSON.</p>
+  </description>
+  <launchable type="desktop-id">io.github.orizipp.OrbitCreative.desktop</launchable>
+  <url type="homepage">https://github.com/orizipp/OrbitCreative</url>
+  <url type="bugtracker">https://github.com/orizipp/OrbitCreative/issues</url>
+  <url type="vcs-browser">https://github.com/orizipp/OrbitCreative</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Idea board</caption>
+      <caption xml:lang="es">Banco de ideas</caption>
+      <image>https://raw.githubusercontent.com/orizipp/OrbitCreative/v0.1.0/packaging/screenshot-ideas.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-30">
+      <description>
+        <p>Primera versión pública de Orbit Creative.</p>
+      </description>
+    </release>
+  </releases>
+</component>

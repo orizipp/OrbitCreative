@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Orbit Creative
+Name[es]=Orbit Creative
+Comment=Local studio for planning, scripts and metrics for creators
+Comment[es]=Estudio local de planificación, guiones y métricas para creadores
+Exec=orbit-creative
+Icon=io.github.orizipp.OrbitCreative
+Terminal=false
+Categories=AudioVideo;
+Keywords=video;script;youtube;creator;
+Keywords[es]=video;guion;youtube;creador;
+StartupNotify=true
+StartupWMClass=orbit-creative-desktop

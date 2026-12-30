@@ -12,6 +12,9 @@ data/
 build-dir/
 .flatpak-builder/
 repo/
+*.local.yml
+.local-app-source/
+.tools/
 .flatpak/
 flatpak-builder-tools/
 flatpak-cargo-generator.py

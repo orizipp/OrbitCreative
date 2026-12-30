@@ -654,23 +654,213 @@ pub async fn support_chat_with_ai(
     Ok((reply, provider))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApiSupportTopic {
+    Gemini,
+    YouTube,
+    Both,
+}
+
+const GEMINI_API_GUIDE: &str = "\
+Para conseguir tu clave de **Gemini** con **Google AI Studio**:\n\
+\n\
+1. Entra a **Google AI Studio** (`aistudio.google.com`) con tu cuenta de Google.\n\
+2. Haz clic en el **botón con forma de llave (`Get API key`)** en la parte inferior del menú lateral izquierdo.\n\
+3. Haz clic en **«Create API key»**, selecciona un proyecto nuevo o existente y copia la clave generada.\n\
+4. En Orbit Creative, abre **«Configurar API»** (en la parte inferior del menú lateral izquierdo), pega tu clave de Gemini, pulsa **«Guardar»** y luego **«Probar conexión»**.\n\
+\n\
+Sin clave de Gemini, la app usa respuestas locales de respaldo para las funciones de IA.";
+
+const YOUTUBE_API_GUIDE: &str = "\
+Para conseguir tu **YouTube Data API v3 Key** con **Google Cloud Console**:\n\
+\n\
+1. Entra a **Google Cloud Console** (`console.cloud.google.com`).\n\
+2. Crea un proyecto nuevo o selecciona uno existente.\n\
+3. Ve a **«Bibliotecas»** (Library), busca **«YouTube Data API v3»** y actívala.\n\
+4. Ve a **«Credenciales»** (Credentials) y haz clic en **«Crear credenciales» > «Clave de API»** (API Key).\n\
+5. Copia esa clave y pégala junto a tu `@handle` en **«Configurar API»** dentro de Orbit Creative, luego pulsa **«Guardar»** y **«Probar conexión»**.";
+
+const YOUTUBE_API_HINT: &str = "Si también necesitas la clave de **YouTube Data API v3**, escríbeme «¿y la de YouTube?» y te muestro sus pasos.";
+
+const API_SECURITY_NOTE: &str = "**Seguridad:** tus claves se guardan localmente en SQLite (se muestran enmascaradas en la interfaz) y nunca salen de tu equipo salvo hacia los servidores oficiales de Google.";
+
+fn normalize_support_text(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            other => other,
+        })
+        .collect()
+}
+
+fn contains_any_support_term(haystack: &str, terms: &[&str]) -> bool {
+    terms.iter().any(|term| haystack.contains(term))
+}
+
+fn contains_support_word(haystack: &str, word: &str) -> bool {
+    haystack.match_indices(word).any(|(idx, _)| {
+        let before = haystack[..idx]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        let after = haystack[idx + word.len()..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        before && after
+    })
+}
+
+fn has_api_signal(q: &str) -> bool {
+    contains_support_word(q, "api")
+        || contains_support_word(q, "apis")
+        || contains_support_word(q, "key")
+        || contains_any_support_term(
+            q,
+            &[
+                "api key",
+                "apikey",
+                "clave",
+                "claves",
+                "credencial",
+                "credenciales",
+                "token",
+                "configurar api",
+                "configurar la api",
+                "configurar las apis",
+                "no tengo api",
+                "obtener key",
+                "crear clave",
+                "crear la clave",
+                "obtener la clave",
+                "conseguir la clave",
+                "conseguir key",
+                "como funciona la ia",
+            ],
+        )
+}
+
+fn detect_explicit_api_topic(q: &str) -> Option<ApiSupportTopic> {
+    let mentions_youtube = q.contains("youtube");
+    let mentions_gemini = q.contains("gemini")
+        || q.contains("google ai studio")
+        || q.contains("ai studio")
+        || q.contains("como funciona la ia");
+    let mentions_cloud = q.contains("google cloud");
+    let channel_context = contains_any_support_term(
+        q,
+        &["canal", "estadisticas", "estadistica", "stats", "metricas"],
+    );
+    let wants_youtube =
+        mentions_youtube || mentions_cloud || (has_api_signal(q) && channel_context);
+    let wants_gemini = mentions_gemini;
+    match (wants_gemini, wants_youtube) {
+        (true, true) => Some(ApiSupportTopic::Both),
+        (false, true) => Some(ApiSupportTopic::YouTube),
+        (true, false) => Some(ApiSupportTopic::Gemini),
+        (false, false) => None,
+    }
+}
+
+fn is_api_followup(q: &str) -> bool {
+    contains_any_support_term(
+        q,
+        &[
+            "como la configuro",
+            "como lo configuro",
+            "como se configura",
+            "como se saca",
+            "como la saco",
+            "como lo saco",
+            "como la consigo",
+            "como lo consigo",
+            "como obtenerla",
+            "como obtenerlo",
+            "como se obtiene",
+            "donde la consigo",
+            "donde la saco",
+            "donde saco",
+            "de donde saco",
+            "y la de ",
+            "y la clave",
+        ],
+    )
+}
+
+fn detect_guide_topic(q: &str) -> Option<ApiSupportTopic> {
+    let mentions_gemini = q.contains("google ai studio") || q.contains("aistudio.google.com");
+    let mentions_youtube =
+        q.contains("google cloud console") || q.contains("console.cloud.google.com");
+    match (mentions_gemini, mentions_youtube) {
+        (true, true) => Some(ApiSupportTopic::Both),
+        (false, true) => Some(ApiSupportTopic::YouTube),
+        (true, false) => Some(ApiSupportTopic::Gemini),
+        (false, false) => None,
+    }
+}
+
+fn previous_api_topic(history: &[SupportChatMessage]) -> Option<ApiSupportTopic> {
+    // El último mensaje del historial es la pregunta actual; miramos los dos anteriores.
+    for message in history.iter().rev().skip(1).take(2) {
+        let normalized = normalize_support_text(message.content.trim());
+        if normalized.is_empty() {
+            continue;
+        }
+        if message.role == "assistant" {
+            if let Some(topic) = detect_guide_topic(&normalized) {
+                return Some(topic);
+            }
+        } else {
+            if let Some(topic) = detect_explicit_api_topic(&normalized) {
+                return Some(topic);
+            }
+            if has_api_signal(&normalized) || is_api_followup(&normalized) {
+                return Some(ApiSupportTopic::Gemini);
+            }
+        }
+    }
+    None
+}
+
+fn api_support_guide(topic: ApiSupportTopic) -> String {
+    match topic {
+        ApiSupportTopic::Gemini => {
+            format!("{GEMINI_API_GUIDE}\n\n{YOUTUBE_API_HINT}\n\n{API_SECURITY_NOTE}")
+        }
+        ApiSupportTopic::YouTube => format!("{YOUTUBE_API_GUIDE}\n\n{API_SECURITY_NOTE}"),
+        ApiSupportTopic::Both => {
+            format!("{GEMINI_API_GUIDE}\n\n{YOUTUBE_API_GUIDE}\n\n{API_SECURITY_NOTE}")
+        }
+    }
+}
+
 /// Respuestas locales de respaldo para el chat de Ayuda cuando no hay IA disponible.
-pub fn support_chat_fallback(question: &str) -> String {
+pub fn support_chat_fallback(question: &str, history: &[SupportChatMessage]) -> String {
     let q = question.to_lowercase();
+    let nq = normalize_support_text(&q);
     let has = |words: &[&str]| words.iter().any(|w| q.contains(w));
 
-    if has(&[
-        "configurar",
-        "configuración",
-        "clave",
-        "api key",
-        "ajustes",
-        "gemini",
-        "youtube api",
-        "token",
-    ]) {
-        "Para configurar las APIs abre «Configurar API» en la parte inferior del menú lateral. Ahí guardas tu @handle del canal, tu YouTube Data API v3 Key y tu clave de Gemini. Después pulsa «Probar conexión» para validar ambos servicios. Las claves se guardan localmente en SQLite, se muestran enmascaradas y nunca se envían a la interfaz en texto plano. Si no hay clave de Gemini, la app usa variantes locales de respaldo.".to_string()
-    } else if has(&["guion", "guiones", "hook", "ppm", "b-roll", "broll"]) {
+    let api_topic = if let Some(topic) = detect_explicit_api_topic(&nq) {
+        Some(topic)
+    } else if has_api_signal(&nq) || is_api_followup(&nq) {
+        previous_api_topic(history).or(Some(ApiSupportTopic::Gemini))
+    } else {
+        None
+    };
+
+    if let Some(topic) = api_topic {
+        return api_support_guide(topic);
+    }
+
+    if has(&["guion", "guiones", "hook", "ppm", "b-roll", "broll"]) {
         "En «Guiones» organizas cada video en Título, Hook, Desarrollo y Cortes/B-roll. El ritmo se mide en PPM (palabras por minuto) y puedes guardar con el botón Guardar o con Ctrl+S. El apartado de IA genera variaciones para 1 minuto respetando tu PPM y el mínimo de caracteres; «Usar en este guion» carga la variación sin sustituir tu historial.".to_string()
     } else if has(&["banco de ideas", "idea", "ideas"]) {
         "En «Banco de ideas» puedes crear ideas con título, descripción, categoría y etiquetas, filtrarlas por Activas, En producción o Archivadas, generar ideas con IA y enviar una idea a Planificación. Las ideas se guardan en tu base local.".to_string()
@@ -1063,5 +1253,76 @@ pub async fn test_ai_connection(api_key: &str) -> ConnectionCheck {
             ok: false,
             message: format!("Error de red con Gemini: {e}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: &str, content: &str) -> SupportChatMessage {
+        SupportChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+        }
+    }
+
+    #[test]
+    fn gemini_guide_mentions_google_ai_studio() {
+        let reply = support_chat_fallback("¿cómo consigo la clave de Gemini?", &[]);
+        assert!(reply.contains("Google AI Studio"));
+        assert!(reply.contains("aistudio.google.com"));
+        assert!(reply.contains("Create API key"));
+        assert!(reply.contains("**Seguridad:**"));
+        assert_eq!(reply.matches("**").count() % 2, 0);
+    }
+
+    #[test]
+    fn youtube_guide_mentions_google_cloud_console() {
+        let reply = support_chat_fallback("¿dónde saco la YouTube Data API key?", &[]);
+        assert!(reply.contains("Google Cloud Console"));
+        assert!(reply.contains("console.cloud.google.com"));
+        assert!(reply.contains("YouTube Data API v3"));
+        assert!(reply.contains("@handle"));
+        assert!(reply.contains("**Seguridad:**"));
+    }
+
+    #[test]
+    fn general_api_guide_includes_youtube_hint() {
+        let reply = support_chat_fallback("configurar api", &[]);
+        assert!(reply.contains("Google AI Studio"));
+        assert!(reply.contains("¿y la de YouTube?"));
+    }
+
+    #[test]
+    fn followup_uses_previous_gemini_topic() {
+        let first = support_chat_fallback("gemini", &[]);
+        let history = vec![
+            msg("user", "gemini"),
+            msg("assistant", &first),
+            msg("user", "¿cómo la configuro?"),
+        ];
+        let reply = support_chat_fallback("¿cómo la configuro?", &history);
+        assert!(reply.contains("Google AI Studio"));
+        assert!(!reply.contains("Google Cloud Console"));
+    }
+
+    #[test]
+    fn followup_uses_previous_youtube_topic() {
+        let first = support_chat_fallback("youtube", &[]);
+        let history = vec![
+            msg("user", "youtube"),
+            msg("assistant", &first),
+            msg("user", "¿dónde la consigo?"),
+        ];
+        let reply = support_chat_fallback("¿dónde la consigo?", &history);
+        assert!(reply.contains("Google Cloud Console"));
+        assert!(!reply.contains("Google AI Studio"));
+    }
+
+    #[test]
+    fn unrelated_question_keeps_generic_help() {
+        let reply = support_chat_fallback("¿cómo funcionan los guiones?", &[]);
+        assert!(reply.contains("En «Guiones»"));
     }
 }

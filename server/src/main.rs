@@ -1154,7 +1154,7 @@ async fn support_chat(
 
     if ai_key.trim().is_empty() {
         return Json(SupportChatResponse {
-            reply: ai::support_chat_fallback(&question),
+            reply: ai::support_chat_fallback(&question, &messages),
             source: "fallback".to_string(),
             message: "Sin API Key de IA configurada; respondiendo con la guía local.".to_string(),
         })
@@ -1180,7 +1180,7 @@ async fn support_chat(
                 "No se pudo consultar Gemini."
             };
             Json(SupportChatResponse {
-                reply: ai::support_chat_fallback(&question),
+                reply: ai::support_chat_fallback(&question, &messages),
                 source: "fallback".to_string(),
                 message: format!("{clean} Respondiendo con la guía local."),
             })
